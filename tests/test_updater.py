@@ -318,6 +318,79 @@ class ServerInstallTests(Base):
             del os.environ["SSC_SERVER_ROOT"]
 
 
+class IncomingListTests(Base):
+    """An updater only knows the kinds of files IT was written for. The file list of the version being installed counts too -
+    otherwise a new folder is silently left out (a server got the terminal page but not its JavaScript)."""
+
+    def new_updater(self, patterns):
+        src = (ROOT / "updater.py").read_text(encoding="utf-8")
+        import re as _re
+        return _re.sub(r"ALLOWED = \[.*?\]\n", "ALLOWED = " + repr(patterns) + "\n", src, count=1, flags=_re.S).encode()
+
+    def tar_with(self, patterns, files):
+        return make_release_tar(drop="updater.py", extra=dict({"updater.py": self.new_updater(patterns)}, **files))               # exactly one updater.py, like a real release
+
+    def write(self, data):
+        p = self.tmp / "in.tar.gz"
+        p.write_bytes(data)
+        return p
+
+    def test_the_new_list_is_read_without_running_it(self):
+        self.assertEqual(updater.incoming_patterns(self.write(self.tar_with(["core.py", "server/extra/*"], {}))), ["core.py", "server/extra/*"])
+        self.assertEqual(updater.incoming_patterns(self.write(make_release_tar())), updater.ALLOWED)        # the real one reads back as itself
+
+    def test_hostile_or_broken_lists_are_ignored(self):
+        hostile = ["../../etc/*", "/etc/passwd", "*", "*.py", ".hidden", "a b", "x;y", "ok/*.js", 5, None]
+        self.assertEqual(updater.incoming_patterns(self.write(self.tar_with(hostile, {}))), ["ok/*.js"])
+        self.assertEqual(updater.incoming_patterns(self.write(b"not a tarball")), [])
+        self.assertEqual(updater.incoming_patterns(self.tmp / "missing.tar.gz"), [])
+        bad_src = make_release_tar(drop="updater.py", extra={"updater.py": b"ALLOWED = [__import__('os').system('touch /tmp/pwned')]\n"})
+        self.assertEqual(updater.incoming_patterns(self.write(bad_src)), [])                              # a list that is not plain data is not evaluated
+        self.assertFalse(Path("/tmp/pwned").exists())
+
+    def test_an_old_updater_still_delivers_a_new_folder(self):
+        FakeGitHub.tarball = self.tar_with(updater.ALLOWED + ["server/newdir/*"], {"server/newdir/a.js": b"console.log(1)"})
+        root = self.tmp / "opt" / "ssc"
+        root.mkdir(parents=True)
+        (root / "VERSION").write_text("1.0.0-beta.5\n")
+        updater.install_server(root=str(root), run=lambda c, **k: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})(), log=lambda m: None, channel="releases")
+        self.assertEqual((root / "server/newdir/a.js").read_text(), "console.log(1)")                     # the running (old) list had no such folder
+        self.assertFalse(updater.allowed("server/newdir/a.js"))
+
+    def test_the_real_vendor_files_and_the_module_arrive(self):
+        old = updater.ALLOWED[:]
+        FakeGitHub.tarball = make_release_tar()                                                            # the new version, built with its own full list
+        updater.ALLOWED[:] = [p for p in old if p != "server/vendor/*"]                                    # ... installed by an updater from before the terminal existed
+        try:
+            root = self.tmp / "opt" / "ssc"
+            root.mkdir(parents=True)
+            (root / "VERSION").write_text("1.0.0-beta.5\n")
+            self.assertFalse(updater.allowed("server/vendor/xterm.js"))
+            updater.install_server(root=str(root), run=lambda c, **k: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})(), log=lambda m: None, channel="releases")
+        finally:
+            updater.ALLOWED[:] = old
+        self.assertTrue((root / "server/xterm_assets.py").exists())                                         # a .py: every updater delivers it
+        self.assertTrue((root / "server/vendor/xterm.js").exists())                                         # and the list of the new version brought the folder along
+
+    def test_unsafe_members_are_still_refused_whatever_the_list_says(self):
+        for members in ([("r/server/../../evil.py", "file", b"x")], [("r/server/x.js", "symlink", b"")]):
+            tar_path = self.tmp / "x.tar.gz"
+            import io as _io
+            buf = _io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                for name, kind, data in members:
+                    ti = tarfile.TarInfo(name)
+                    if kind == "symlink":
+                        ti.type, ti.linkname = tarfile.SYMTYPE, "/etc/passwd"
+                    else:
+                        ti.size = len(data)
+                    tar.addfile(ti, _io.BytesIO(data))
+            tar_path.write_bytes(buf.getvalue())
+            with self.assertRaises(updater.UpdateError, msg=str(members)):
+                updater.safe_extract(tar_path, self.tmp / "stage", ["server/*", "*.py"])
+        self.assertFalse((self.tmp / "evil.py").exists())
+
+
 class CommitUpdateTests(Base):
     """A new commit on the main branch is an update - no release needed."""
     SHA2 = "b" * 40

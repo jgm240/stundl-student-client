@@ -486,10 +486,11 @@ def make_handler():
                 return self.j(403, {"error": "admin only"})
             if name not in self.VENDOR_FILES:
                 return self.j(404, {"error": "not found"})
-            try:
-                return self.send(200, (HERE / "vendor" / name).read_bytes(), self.VENDOR_FILES[name] + "; charset=utf-8")
-            except OSError:
+            import xterm_assets                                          # a Python module, so every updater delivers it (see vendor/pack.py)
+            data = xterm_assets.get(name)
+            if data is None:
                 return self.j(404, {"error": "not found"})
+            return self.send(200, data, self.VENDOR_FILES[name] + "; charset=utf-8")
 
         def terminal_ws(self, s):
             import webterm

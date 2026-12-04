@@ -266,11 +266,34 @@ def download_app(dest_dir, tag=None, platform=None, progress=None):
 
 
 # ------------------------------------------------------------------ SSC Server: install the code
-def allowed(path):
-    return any(fnmatch.fnmatch(path, pat) for pat in ALLOWED)
+def allowed(path, extra=()):
+    return any(fnmatch.fnmatch(path, pat) for pat in (*ALLOWED, *extra))
 
 
-def safe_extract(tar_path, stage):
+PATTERN_OK = re.compile(r"^[A-Za-z0-9_./*-]{1,100}$")
+
+
+def incoming_patterns(tar_path):
+    """The file list (ALLOWED) of the version that is being installed, read from its updater.py WITHOUT running it. Without this, an old updater
+    silently leaves out any new kind of file or folder the new version brings (that is how a server once got the terminal page but not its
+    JavaScript). Only plain patterns are taken: no '..', not absolute."""
+    import ast
+    try:
+        with tarfile.open(tar_path, "r:gz") as tar:
+            for m in tar:
+                parts = [p for p in m.name.split("/") if p not in ("", ".")]
+                if len(parts) == 2 and parts[1] == "updater.py" and m.isreg() and m.size < 1_000_000:
+                    tree = ast.parse(tar.extractfile(m).read().decode("utf-8", "replace"))
+                    for node in tree.body:
+                        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "ALLOWED" for t in node.targets):
+                            vals = ast.literal_eval(node.value)
+                            return [v for v in vals if isinstance(v, str) and PATTERN_OK.match(v) and ".." not in v and not v.startswith(("/", "*", "."))]
+    except (OSError, tarfile.TarError, SyntaxError, ValueError):
+        pass
+    return []
+
+
+def safe_extract(tar_path, stage, extra=()):
     """Unpack only whitelisted regular files (the archive's top folder is dropped). Anything odd aborts the update."""
     stage, count = Path(stage), 0
     with tarfile.open(tar_path, "r:gz") as tar:
@@ -285,7 +308,7 @@ def safe_extract(tar_path, stage):
                 raise UpdateError(f"the archive contains something that is not a plain file ({rel}) - stopped")
             if ".." in parts or m.name.startswith("/") or any(p.startswith("..") for p in parts):
                 raise UpdateError(f"unsafe path in the archive ({m.name}) - stopped")
-            if not allowed(rel):
+            if not allowed(rel, extra):
                 continue
             if m.size > 8 * 1024 * 1024:
                 raise UpdateError(f"{rel} is unexpectedly large - stopped")
@@ -356,7 +379,7 @@ def install_server(tag=None, root="/opt/ssc", run=None, log=print, channel=None,
     try:
         tarball = download(url, work / "src.tar.gz")
         stage = work / "stage"
-        n = safe_extract(tarball, stage)
+        n = safe_extract(tarball, stage, incoming_patterns(tarball))
         log(f"Unpacked {n} files; checking them ...")
         version = verify_stage(stage)
         if expect is not None and version != expect:

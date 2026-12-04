@@ -70,6 +70,23 @@ class VendorTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256((ROOT / "server/vendor" / name).read_bytes()).hexdigest(), want, name)
         self.assertTrue((ROOT / "server/vendor/VENDOR.md").exists())
 
+    def test_the_python_module_is_the_same_as_the_files(self):
+        import xterm_assets
+        self.assertEqual(sorted(xterm_assets.names()), ["addon-fit.js", "xterm.css", "xterm.js"])
+        for name in xterm_assets.names():
+            data = xterm_assets.get(name)
+            self.assertEqual(data, (ROOT / "server/vendor" / name).read_bytes(), name)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), self.PINNED[name], name)
+            self.assertEqual(xterm_assets.SHA256[name], self.PINNED[name])
+        self.assertIsNone(xterm_assets.get("nothing.js"))
+        self.assertIsNone(xterm_assets.get("../auth.py"))
+
+    def test_packing_again_changes_nothing(self):
+        before = (ROOT / "server/xterm_assets.py").read_text()
+        import subprocess
+        subprocess.run([sys.executable, str(ROOT / "server/vendor/pack.py")], check=True)
+        self.assertEqual((ROOT / "server/xterm_assets.py").read_text(), before)                  # the module is reproducible from the files
+
     def test_they_ship_with_the_image_and_the_updater(self):
         import updater
         for name in ("xterm.js", "xterm.css", "addon-fit.js"):
@@ -762,6 +779,16 @@ class WebTests(unittest.TestCase):
             self.assertEqual(Client(self.port).req("GET", "/vendor/" + name)[0], 403)
         for bad in ("../auth.py", "..%2fauth.py", "VENDOR.md", "xterm.LICENSE", "nothing.js", ""):
             self.assertEqual(self.c["boss"].req("GET", "/vendor/" + bad)[0], 404, bad)
+
+    def test_the_files_are_served_from_the_module_not_from_a_folder(self):
+        import xterm_assets
+        old = xterm_assets.get
+        xterm_assets.get = lambda name: b"/* from the module */" if name == "xterm.js" else old(name)
+        try:
+            s, body, r = self.c["boss"].req("GET", "/vendor/xterm.js")
+        finally:
+            xterm_assets.get = old
+        self.assertEqual((s, body), (200, "/* from the module */"))                                  # so a server without a vendor/ folder still works
 
     # ---- status and the switch
     def test_status(self):

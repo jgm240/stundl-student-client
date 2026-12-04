@@ -275,7 +275,7 @@ async function termHttp(){const pw=($("#tpw2")||{}).value||"";if(!pw)return say(
  try{await api("/api/admin/terminal/enable",{enabled:true,password:pw,allow_http:$("#tah2").checked});say("Saved.");show("Terminal")}catch(e){say(e.message,false)}}
 const termLoad=()=>new Promise((ok,bad)=>{if(window.Terminal&&window.FitAddon)return ok();
  const css=document.createElement("link");css.rel="stylesheet";css.href="/vendor/xterm.css";document.head.appendChild(css);
- const add=(src)=>new Promise((res,rej)=>{const s=document.createElement("script");s.src=src;s.onload=res;s.onerror=()=>rej(new Error("could not load "+src));document.head.appendChild(s)});
+ const add=(src)=>new Promise((res,rej)=>{const s=document.createElement("script");s.src=src;s.onload=res;s.onerror=()=>rej(new Error("The terminal's files could not be loaded ("+src+"). Reload this page (Ctrl+Shift+R); if it persists, update the server: sudo ssconfig update --install"));document.head.appendChild(s)});
  add("/vendor/xterm.js").then(()=>add("/vendor/addon-fit.js")).then(ok,bad)});
 async function termOpen(){const pw=$("#tpw").value;if(!pw)return say("Enter your password.",false);termClose(true);
  try{await termLoad()}catch(e){return say(e.message,false)}
