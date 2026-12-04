@@ -44,7 +44,7 @@ DEFAULTS = {
              "kinds": ["timetable", "homework", "exam"], "digest": False, "digest_time": "17:00", "alerts": True},
     "health": {"enabled": True, "disk_warn": 85, "disk_crit": 95, "temp_warn": 80, "battery_warn": 15},
     "autoupdate": {"enabled": False, "time": "04:00"},
-    "update": {"channel": "commits"},
+    "update": {"channel": "commits", "github_client_id": ""},
     "terminal": {"enabled": False, "idle_minutes": 15, "allow_http": False},
     "files": {"enabled": False, "allow_http": False, "idle_minutes": 15, "elevate_minutes": 5},
     "schedule": {"enabled": False, "off": "22:00", "on": "06:00", "days": list(DAYS), "mode": "quiet", "spin_down_disks": True, "screen_off": True, "stop_ssh": False},
@@ -306,6 +306,9 @@ def validate(cfg):
 
     if c["update"]["channel"] not in ("commits", "releases"):
         raise ValueError("updates: follow 'commits' (every new commit) or 'releases'")
+    c["update"]["github_client_id"] = str(c["update"].get("github_client_id", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9._]{0,40}", c["update"]["github_client_id"]):
+        raise ValueError("updates: the GitHub OAuth client id is letters and digits (up to 40)")
     tm = c["terminal"]
     tm["enabled"], tm["allow_http"] = _bool(tm["enabled"]), _bool(tm["allow_http"])
     try:

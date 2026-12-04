@@ -542,8 +542,9 @@ class ConsoleAndPageTests(unittest.TestCase):
         root = self.d / "root"
         os.environ["SSC_ROOT"] = str(root)
         try:
-            tls.local_ca("schule", ["192.168.1.9"], real, root, server_days=5)
             self.sc.main(["https", "localca"])
+            # a nearly expired certificate for exactly the names the renewal will see (the machine's own addresses, or none)
+            tls.local_ca(serverconf.load()["network"]["hostname"], [], real, root, force=True, server_days=5)
             before = (root / "etc/ssc/tls/cert.pem").read_text()
             if os.geteuid() == 0 or os.environ.get("SSC_ROOT"):
                 self.assertEqual(self.sc.main(["https", "renew"]), 0)

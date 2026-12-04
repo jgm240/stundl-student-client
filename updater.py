@@ -69,19 +69,169 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _trusted(newurl):
             raise UpdateError(f"refused a redirect to {urllib.parse.urlparse(newurl).hostname}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlparse(newurl).netloc != urllib.parse.urlparse(API).netloc:
+            new.headers.pop("Authorization", None)                    # the token goes to the API and nowhere else, not even after a redirect
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+def _http_problem(e):
+    """GitHub's 403/429 almost always mean the rate limit for anonymous requests (60 an hour for the whole network the server is on)."""
+    h = e.headers or {}
+    if e.code in (403, 429):
+        when = ""
+        try:
+            reset = int(h.get("X-RateLimit-Reset") or 0)
+            if reset:
+                import datetime
+                when = " It resets at " + datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).strftime("%H:%M UTC") + "."
+            elif h.get("Retry-After"):
+                when = f" Try again in {int(h['Retry-After'])} seconds."
+        except (ValueError, OSError, OverflowError):
+            pass
+        if h.get("X-RateLimit-Remaining") == "0" or e.code == 429 or when:
+            return "GitHub answered " + str(e.code) + ": too many update checks from this network (GitHub allows 60 an hour per address, shared by everyone behind the same router)." + when + " Nothing is wrong with the server; try again later."
+        return f"GitHub answered {e.code}: access refused (a firewall or proxy of this network may be blocking api.github.com)"
+    return f"GitHub answered {e.code}"
 
 
 def _open(url, timeout=30):
     if not _trusted(url):
         raise UpdateError("refused to contact " + (urllib.parse.urlparse(url).hostname or "that address"))
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json, application/octet-stream"})
+    headers = {"User-Agent": UA, "Accept": "application/vnd.github+json, application/octet-stream"}
+    tok = github_token() if urllib.parse.urlparse(url).netloc == urllib.parse.urlparse(API).netloc else None
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+    req = urllib.request.Request(url, headers=headers)
     try:
         return urllib.request.build_opener(_Redirects()).open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
-        raise UpdateError(f"GitHub answered {e.code}")
+        if e.code == 401 and tok:                                     # a revoked or expired token must not stop updates: go on anonymously
+            headers.pop("Authorization")
+            try:
+                return urllib.request.build_opener(_Redirects()).open(urllib.request.Request(url, headers=headers), timeout=timeout)
+            except urllib.error.HTTPError as e2:
+                raise UpdateError(_http_problem(e2))
+            except (urllib.error.URLError, OSError) as e2:
+                raise UpdateError(f"can't reach GitHub: {getattr(e2, 'reason', e2)}")
+        raise UpdateError(_http_problem(e))
     except (urllib.error.URLError, OSError) as e:
         raise UpdateError(f"can't reach GitHub: {getattr(e, 'reason', e)}")
+
+
+# ------------------------------------------------------------------ signing in to GitHub (only to be allowed more API calls: 5000 an hour instead of 60)
+GH_VAULT_KEY = "github-token"
+GH_CLIENT_ID = ""              # the client id of an OAuth App (with 'Device Flow' switched on) - public by design; `update.github_client_id` in server.json overrides it
+_DEVICE = {}
+
+
+def _vault():
+    os.environ.setdefault("SSC_VAULT", "file")
+    import vault
+    return vault
+
+
+def github_token():
+    """The saved token (server edition only), or None. It has no permissions at all - it only identifies the server to GitHub for the rate limit."""
+    if flavor() != "server":
+        return None
+    try:
+        return _vault().get(GH_VAULT_KEY) or None
+    except Exception:
+        return None
+
+
+def client_id():
+    try:
+        import serverconf
+        return serverconf.load()["update"].get("github_client_id") or GH_CLIENT_ID
+    except Exception:
+        return GH_CLIENT_ID
+
+
+def _gh_post(url, fields, timeout=20):
+    if not _trusted(url):
+        raise UpdateError("refused to contact that address")
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), headers={"User-Agent": UA, "Accept": "application/json"}, method="POST")
+    try:
+        with urllib.request.build_opener(_Redirects()).open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise UpdateError(_http_problem(e))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise UpdateError(f"can't reach GitHub: {getattr(e, 'reason', e)}")
+
+
+def device_start():
+    """Step 1 of 'Sign in with GitHub': -> {user_code, verification_uri, expires_in, interval}. The admin types the code in at github.com."""
+    cid = client_id()
+    if not cid:
+        raise UpdateError("no OAuth App client id is set (ssconfig set update.github_client_id ...) - or paste a token instead")
+    r = _gh_post("https://github.com/login/device/code", {"client_id": cid})
+    if "device_code" not in r:
+        raise UpdateError("GitHub: " + str(r.get("error_description") or r.get("error") or "no code"))
+    _DEVICE.clear()
+    _DEVICE.update(code=r["device_code"], until=time.time() + int(r.get("expires_in", 900)), interval=int(r.get("interval", 5)))
+    return dict(user_code=r["user_code"], verification_uri=r.get("verification_uri", "https://github.com/login/device"), expires_in=int(r.get("expires_in", 900)),
+                interval=int(r.get("interval", 5)))
+
+
+def device_poll():
+    """Step 2, repeated until the admin has approved: -> {done: bool, wait: seconds}. Saves the token when approved."""
+    if not _DEVICE or time.time() > _DEVICE["until"]:
+        _DEVICE.clear()
+        raise UpdateError("the code ran out - start again")
+    r = _gh_post("https://github.com/login/oauth/access_token", {"client_id": client_id(), "device_code": _DEVICE["code"],
+                                                                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+    if r.get("access_token"):
+        _DEVICE.clear()
+        save_token(r["access_token"], verify=False)
+        return dict(done=True)
+    err = r.get("error")
+    if err in ("authorization_pending", "slow_down"):
+        if err == "slow_down":
+            _DEVICE["interval"] += 5
+        return dict(done=False, wait=_DEVICE["interval"])
+    _DEVICE.clear()
+    raise UpdateError({"expired_token": "the code ran out - start again", "access_denied": "you said no on github.com"}.get(err, "GitHub: " + str(err or "unknown answer")))
+
+
+def save_token(token, verify=True):
+    token = str(token or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{20,255}", token):
+        raise UpdateError("that does not look like a GitHub token")
+    if verify:
+        req = urllib.request.Request(api_base() + "/user", headers={"User-Agent": UA, "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"})
+        try:
+            urllib.request.build_opener(_Redirects()).open(req, timeout=20).close()
+        except urllib.error.HTTPError as e:
+            raise UpdateError("GitHub does not accept this token" if e.code == 401 else _http_problem(e))
+        except (urllib.error.URLError, OSError) as e:
+            raise UpdateError(f"can't reach GitHub: {getattr(e, 'reason', e)}")
+    _vault().set(GH_VAULT_KEY, token)
+
+
+def forget_token():
+    try:
+        _vault().delete(GH_VAULT_KEY)
+    except Exception:
+        pass
+
+
+def github_status():
+    """Signed in or not, as whom, and how many API calls are left this hour (asking for this does not count)."""
+    out = dict(signed_in=bool(github_token()), client_id=bool(client_id()), login="", limit=None, remaining=None, reset=None, error="")
+    try:
+        with _open(f"{api_base()}/rate_limit") as r:
+            core = json.loads(r.read().decode("utf-8"))["resources"]["core"]
+        out.update(limit=core.get("limit"), remaining=core.get("remaining"), reset=core.get("reset"))
+        if out["signed_in"]:
+            with _open(f"{api_base()}/user") as r:
+                out["login"] = str(json.loads(r.read().decode("utf-8")).get("login", ""))
+    except (UpdateError, ValueError, KeyError) as e:
+        out["error"] = str(e)
+    return out
 
 
 def api_base():

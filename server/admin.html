@@ -45,7 +45,7 @@ async function logout(){await api("/api/logout",{});location.href="/"}
 async function show(t){tab=t;[S,C]=await Promise.all([api("/api/admin/status"),api("/api/admin/config")]);
   $("#ver").textContent="v"+S.version+" · up "+Math.round(S.uptime/60)+" min";
   $("#nav").innerHTML=TABS.map(x=>`<button class="${x===t?"on":""}" onclick="show('${x}')">${x}</button>`).join("");
-  $("#page").innerHTML=await PAGES[t]()}
+  $("#page").innerHTML=await PAGES[t]();if($("#gh"))ghLoad()}
 const cfg=async(patch,msg)=>run(()=>api("/api/admin/config",patch),msg);
 const chk=(id,v)=>`<input type="checkbox" id="${id}" ${v?"checked":""}>`;
 const apply=()=>S.apply?`<div class="card"><b>Last system change:</b> ${esc(S.apply.ok?"applied":"problem")} · ${esc((S.apply.messages||[]).join("; "))}</div>`:"";
@@ -63,6 +63,7 @@ Overview:async()=>{const H=await api("/api/admin/health").catch(()=>({alerts:[],
  <div class="row"><div><label>Updates follow</label><select id="uch" onchange="cfg({update:{channel:this.value}},'Saved')"><option value="commits" ${C.update.channel==="commits"?"selected":""}>Every new commit (no release needed)</option><option value="releases" ${C.update.channel==="releases"?"selected":""}>Published releases only</option></select></div></div>
  <div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("aue",C.autoupdate.enabled)} Install new versions by itself every day at</label><input id="aut" type="time" value="${esc(C.autoupdate.time)}"><button class="b p" onclick="saveAutoUpd()">Save</button></div>
  <p class="sub">${S.autoupdate?"Last automatic check: "+esc(S.autoupdate.day)+" - "+esc(S.autoupdate.result||""):"Updates come from this project's GitHub releases."} Only a commit whose automatic tests passed is installed by itself. If a new version does not start, the old one is put back at once (and that version is not tried again). By hand: <code>ssconfig update --rollback</code>.</p></div>
+ <h2>GitHub account</h2><div class="card" id="gh"><p class="sub">Looking…</p></div>
  <h2>Wall-display links</h2><div class="card">${S.links.enabled?(S.links.urls.map(u=>`<div class="kv"><span>${esc(u.host)}</span><div><code>${esc(u.browser)}</code><br><code>${esc(u.wall)}</code></div></div>`).join("")||"<span class='sub'>No network address yet.</span>")
  +`<div class="row"><button class="b" onclick="if(confirm('Create a new link? Displays using the old one stop working.'))run(()=>api('/api/admin/links/rotate',{}),'New link created')">New link</button>
  <span class="sub">${S.links.long?"Long links required (64 characters).":"Standard links (32 characters)."} ${S.links.expired?"<b style='color:var(--bad)'>The link has expired - make a new one.</b>":S.links.expires_at?"Valid until "+when(S.links.expires_at)+".":""} Shows the first child only.</span></div>`:"<span class='sub'>Link access is turned off (Web & links).</span>"}</div>`},
@@ -411,12 +412,26 @@ async function saveUntis(){const qr=$("#qr").value.trim();
   const body=qr?{qr,test:true,profile:kid()}:{server:$("#us").value,school:$("#uc").value,user:$("#uu").value,key:$("#uk").value,test:true,profile:kid()};
   say("Saving and testing the login…");
   try{const r=await api("/api/admin/untis",body);say(r.message||"Saved",r.tested!==false);$("#qr").value="";$("#uk").value="";setTimeout(()=>show("WebUntis"),2500)}catch(e){say(e.message,false)}}
+/* signing in to GitHub only raises the limit for update checks (60 -> 5000 an hour); the token has no permissions and is kept in the server's vault */
+async function ghLoad(){const el=$("#gh");if(!el)return;let g;try{g=await api("/api/admin/github")}catch(e){if(e)el.innerHTML="<p class='sub'>"+esc(e.message)+"</p>";return}
+  const left=g.remaining==null?"":"Update checks left this hour: <b>"+g.remaining+"</b> of "+g.limit+(g.reset?" (resets "+new Date(g.reset*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})+")":"")+".";
+  el.innerHTML=(g.signed_in?"<div class='kv'><span>Signed in as</span><b>"+esc(g.login||"(a token is saved)")+"</b></div>":"<p class='sub'>Not signed in: GitHub allows only 60 update checks an hour for everyone behind the same router. Signing in raises that to 5000. It gives the server no access to your account or your repositories.</p>")
+   +"<p class='sub'>"+left+(g.error?" <span style='color:var(--bad,#f66)'>"+esc(g.error)+"</span>":"")+"</p><div id='ghflow'></div>"
+   +"<div class='row'>"+(g.signed_in?"<button class='b' onclick='ghForget()'>Sign out</button>":"<button class='b p' onclick='ghStart()'>Sign in with GitHub</button>")+"<button class='b' onclick='ghToken()'>Use a token instead…</button></div>"}
+let ghTimer=null;
+async function ghStart(){const f=$("#ghflow");clearInterval(ghTimer);try{const d=await api("/api/admin/github/start",{});
+  f.innerHTML="<div class='card'>Open <a href='"+esc(d.verification_uri)+"' target='_blank' rel='noopener'>"+esc(d.verification_uri)+"</a> and enter this code:<div style='font:700 28px ui-monospace,monospace;letter-spacing:4px;margin:10px 0'>"+esc(d.user_code)+"</div><span class='sub'>Waiting for you to approve it on GitHub…</span></div>";
+  let wait=Math.max(5,d.interval)*1000;const tick=async()=>{try{const r=await api("/api/admin/github/poll",{});if(r.done){say("Signed in to GitHub");ghLoad();return}wait=Math.max(5,r.wait||5)*1000}catch(e){if(e){f.innerHTML="<p class='sub'>"+esc(e.message)+"</p>"}return}
+    ghTimer=setTimeout(tick,wait)};ghTimer=setTimeout(tick,wait)}catch(e){if(e)f.innerHTML="<p class='sub'>"+esc(e.message)+"</p>"}}
+async function ghToken(){const f=$("#ghflow");f.innerHTML="<div class='card'><p class='sub' style='margin-top:0'>On github.com: Settings → Developer settings → Personal access tokens → generate one <b>without ticking any permission</b>. Paste it here.</p><input id='ghtok' type='password' autocomplete='off' placeholder='ghp_… or github_pat_…' style='width:100%'><div class='row'><button class='b p' id='ghsave'>Save</button></div></div>";
+  $("#ghsave").onclick=async()=>{const tok=$("#ghtok").value;const pw=await askPassword("Your admin password, to save the token:");if(pw===null)return;try{await api("/api/admin/github/token",{token:tok,password:pw});$("#ghtok")&&($("#ghtok").value="");say("Token saved");ghLoad()}catch(e){if(e)say(e.message,false)}}}
+async function ghForget(){const pw=await askPassword("Your admin password, to sign out of GitHub:");if(pw===null)return;try{await api("/api/admin/github/forget",{password:pw});say("Signed out of GitHub");ghLoad()}catch(e){if(e)say(e.message,false)}}
 async function chkUpd(){const el=$("#upd");el.textContent="Checking…";
   try{const r=await fetch("/api/update/check"),j=await r.json();
     if(!r.ok){el.textContent=j.error||"Could not check";return}
     if(!j.update_available){el.textContent="You're up to date.";return}
     if(j.channel==="commits"){const ci={passed:"tests passed",failed:"tests FAILED",pending:"tests still running",unknown:"no test result"}[j.ci]||"";
-      el.innerHTML="A new version is available: <b>"+esc(j.notes||"new commit")+"</b> ("+esc(j.latest)+", "+esc(ci)+"). <a href='"+esc(j.url)+"' target='_blank' rel='noopener'>See the change</a> "+(j.ci==="failed"?"":"<button class='b p' onclick='instUpd()'>Install update</button>");return}
+      el.innerHTML="A new version is available: <b>"+esc(j.notes||"new commit")+"</b> ("+esc(j.latest)+", "+esc(ci)+"). <a href='"+esc(j.url)+"' target='_blank' rel='noopener'>See the change</a> "+(j.ci==="failed"?"<br><b>Why there is no Install button:</b> the automatic tests for this version <b>failed</b> on GitHub, so it is not offered - it could break the server. It becomes available as soon as a newer version passes its tests (check again in a few minutes). <a href='"+esc(j.url)+"' target='_blank' rel='noopener'>Open the change</a> and its test results on GitHub.":(j.ci==="pending"?"<br>The tests are still running; the button is shown once they are done. ":"")+"<button class='b p' onclick='instUpd()'>Install update</button>");return}
     el.innerHTML="Version "+esc(j.latest)+" is available. <a href='"+esc(j.url)+"' target='_blank' rel='noopener'>Release notes</a> <button class='b p' onclick='instUpd()'>Install update</button>"}
   catch(e){el.textContent="Could not check for updates"}}
 async function instUpd(){if(!confirm("Download and install the new version now? The web service restarts."))return;

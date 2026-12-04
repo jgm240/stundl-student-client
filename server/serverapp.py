@@ -927,6 +927,9 @@ def make_handler():
                                         certbot=bool(__import__("shutil").which("certbot"))))
             if u.path == "/api/admin/terminal/status":
                 return self.j(200, self.terminal_status(s["name"]))
+            if u.path == "/api/admin/github":
+                import updater
+                return self.j(200, updater.github_status())
             if u.path == "/api/admin/mail":
                 import mailer
                 return self.j(200, {"password_set": mailer.has_password(), "mail": cfg["mail"]})
@@ -1045,6 +1048,27 @@ def make_handler():
                     sent = wake.send(dev["mac"], wake.broadcasts([a for _, a in addresses()]))
                     auth.audit(auth.db(), who, "wake-on-lan", dev["name"], self.ip())
                     return self.j(200, {"sent": sent, "device": dev["name"]})
+                if u.path.startswith("/api/admin/github/"):
+                    import updater
+                    act = u.path.rsplit("/", 1)[1]
+                    try:
+                        if act == "start":
+                            return self.j(200, updater.device_start())
+                        if act == "poll":
+                            r = updater.device_poll()
+                            if r["done"]:
+                                auth.audit(auth.db(), who, "github-signed-in", "device", self.ip())
+                            return self.j(200, r)
+                        if act in ("token", "forget"):
+                            auth.verify_admin(who, str(b.get("password", "")), self.ip(), what="github-token")     # a token is a secret: like the mail password
+                            if act == "token":
+                                updater.save_token(b.get("token"))
+                            else:
+                                updater.forget_token()
+                            auth.audit(auth.db(), who, "github-token-" + ("saved" if act == "token" else "removed"), "", self.ip())
+                            return self.j(200, updater.github_status())
+                    except updater.UpdateError as e:
+                        raise ValueError(str(e))
                 if u.path == "/api/admin/mail/password":
                     import mailer
                     mailer.set_password(str(b.get("password", "")))

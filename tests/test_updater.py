@@ -529,5 +529,24 @@ class CommitUpdateTests(Base):
             __import__("serverconf").validate({"update": {"channel": "nightly"}})
 
 
+class RateLimitMessageTests(unittest.TestCase):
+    def err(self, code, headers):
+        import email.message, urllib.error
+        m = email.message.Message()
+        for k, v in headers.items():
+            m[k] = v
+        return urllib.error.HTTPError("https://api.github.com/x", code, "x", m, None)
+
+    def test_rate_limit_is_explained(self):
+        msg = updater._http_problem(self.err(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000000"}))
+        self.assertIn("too many update checks", msg)
+        self.assertIn("UTC", msg)
+        self.assertIn("too many", updater._http_problem(self.err(429, {"Retry-After": "30"})))
+
+    def test_other_403_and_codes(self):
+        self.assertIn("firewall", updater._http_problem(self.err(403, {})))
+        self.assertEqual(updater._http_problem(self.err(404, {})), "GitHub answered 404")
+
+
 if __name__ == "__main__":
     unittest.main()
