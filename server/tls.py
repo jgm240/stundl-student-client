@@ -1,5 +1,7 @@
-"""HTTPS for the web panel. Three sources for the certificate (settings: tls.source):
+"""HTTPS for the web panel. Four sources for the certificate (settings: tls.source):
   self-signed   made on this machine (browsers warn once, the traffic is encrypted)
+  local-ca      a small private certificate authority on this server issues the certificate; install the CA's PUBLIC certificate once on each
+                device (macOS, iOS profile, Windows, Android, Linux) and https:// is trusted without warnings. The CA key never leaves the server
   custom        your own certificate + key (from a company CA, mkcert, Let's Encrypt done elsewhere ...) - installed after a check that they belong together
   letsencrypt   a real certificate from Let's Encrypt through certbot (webroot challenge served by this web service), renewed by a daily timer
 Files: /etc/ssc/tls/cert.pem (the certificate, with its chain) and key.pem (readable by the web service only)."""
@@ -307,3 +309,173 @@ def letsencrypt(domain, email, staging=False, root=None, run=_run, renew=False, 
         return "the certificate is still valid; nothing to renew", False
     note = install(cert, key, root, run, source="letsencrypt", info={"domain": domain, "staging": bool(staging)})
     return note + (" (from the Let's Encrypt STAGING server: browsers do not trust it)" if staging else ""), True
+
+
+# ------------------------------------------------------------------ a private certificate authority (the "Generate certificate" button)
+CA_DAYS = 3650
+SERVER_DAYS = 800                    # under Apple's 825-day limit
+RENEW_DAYS = 30                      # a certificate of the local CA is issued again when less than this is left
+FORMATS = {"crt": ("application/x-x509-ca-cert", "ssc-server-ca.crt"), "cer": ("application/x-x509-ca-cert", "ssc-server-ca.cer"),
+           "mobileconfig": ("application/x-apple-aspen-config", "ssc-server-ca.mobileconfig")}
+# The CA may only vouch for private addresses and local names - so a copy of its key (or of this very CA, trusted on your phone) could never
+# be used to impersonate a real website.
+NAME_CONSTRAINTS = ("DNS:.local", "DNS:.lan", "DNS:.home", "DNS:.internal", "DNS:.home.arpa", "DNS:.fritz.box", "DNS:localhost",
+                    "IP:127.0.0.0/255.0.0.0", "IP:10.0.0.0/255.0.0.0", "IP:172.16.0.0/255.240.0.0", "IP:192.168.0.0/255.255.0.0", "IP:169.254.0.0/255.255.0.0")
+
+
+def ca_dir(root=None):
+    return Path(root or serverconf.system_root()) / "etc/ssc/ca"
+
+
+def ca_exists(root=None):
+    return (ca_dir(root) / "ca.crt").exists() and (ca_dir(root) / "ca.key").exists()
+
+
+def ca_pem(root=None):
+    """The CA's PUBLIC certificate (PEM text), or None. The key is never read here."""
+    try:
+        return (ca_dir(root) / "ca.crt").read_text()
+    except OSError:
+        return None
+
+
+def ca_der(root=None):
+    pem = ca_pem(root)
+    m = re.search(r"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", pem or "", re.S)
+    return base64.b64decode("".join(m.group(1).split())) if m else None
+
+
+def ca_info(root=None, run=_run, now=None):
+    pem = ca_pem(root)
+    if not pem:
+        return {"present": False}
+    out = {"present": True, "fingerprint": fingerprint(pem), "subject": "", "not_after": "", "days_left": None}
+    try:
+        r = run(["openssl", "x509", "-in", str(ca_dir(root) / "ca.crt"), "-noout", "-subject", "-enddate"])
+        for line in (r.stdout if r.returncode == 0 else "").splitlines():
+            if line.startswith("subject="):
+                out["subject"] = line.split("=", 1)[1].strip()
+            elif line.startswith("notAfter="):
+                out["not_after"] = line.split("=", 1)[1].strip()
+                try:
+                    out["days_left"] = int((time.mktime(time.strptime(out["not_after"], "%b %d %H:%M:%S %Y %Z")) - (now or time.time())) // 86400)
+                except ValueError:
+                    pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def _names(hostname, ips):
+    dns = [hostname, hostname + ".local", "localhost"]
+    addrs = sorted({str(ipaddress.IPv4Address(i)) for i in ips} | {"127.0.0.1"})
+    return dns, addrs
+
+
+def _ca_conf(hostname):
+    return ("[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = v3_ca\n[dn]\nCN = SSC Server CA (" + hostname + ")\nO = SSC Server\n"
+            "[v3_ca]\nbasicConstraints = critical,CA:TRUE,pathlen:0\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n"
+            "nameConstraints = critical," + ",".join("permitted;" + n for n in (("DNS:" + hostname,) + NAME_CONSTRAINTS)) + "\n")
+
+
+def _server_conf(hostname, dns, addrs):
+    san = ",".join([f"DNS:{d}" for d in dns] + [f"IP:{a}" for a in addrs])
+    return ("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = " + hostname + "\nO = SSC Server\n"
+            "[v3_srv]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n"
+            "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\nsubjectAltName = " + san + "\n")
+
+
+def local_ca(hostname, ips, run, root=None, new_ca=False, force=False, server_days=SERVER_DAYS):
+    """The 'Generate certificate' button: make the CA if there is none (or a new one on request) and issue the server certificate from it - unless the
+    current one is still good for these names. -> note. Raises RuntimeError (nothing is installed then)."""
+    import tempfile
+    if not serverconf.HOSTNAME_RE.match(hostname):
+        raise RuntimeError("certificate: invalid host name")
+    dns, addrs = _names(hostname, ips)
+    want = {"hostname": hostname, "ips": addrs}
+    notes = []
+    d = tls_dir(root)
+    try:
+        have = json.loads((d / "meta.json").read_text())
+    except (OSError, ValueError):
+        have = {}
+    ca = ca_dir(root)
+    made_ca = False
+    if new_ca or not ca_exists(root):
+        made_ca = True
+    elif not force and exists(root) and have.get("source") == "local-ca" and {k: have.get(k) for k in ("hostname", "ips")} == want:
+        info = details(root, run)
+        if info["days_left"] is not None and info["days_left"] > RENEW_DAYS:
+            return "the certificate from your own CA is still good for these names"
+    ca.mkdir(parents=True, exist_ok=True)
+    os.chmod(ca, 0o755)
+    work = Path(tempfile.mkdtemp(prefix=".work-", dir=str(ca)))
+    os.chmod(work, 0o700)
+    try:
+        if made_ca:
+            (work / "ca.cnf").write_text(_ca_conf(hostname))
+            r = run(["openssl", "req", "-x509", "-new", "-newkey", "rsa:3072", "-nodes", "-keyout", str(work / "ca.key"), "-out", str(work / "ca.crt"),
+                     "-days", str(CA_DAYS), "-sha256", "-config", str(work / "ca.cnf")])
+            if r.returncode != 0:
+                raise RuntimeError("could not make the certificate authority: " + ((r.stderr or r.stdout) or "openssl failed").strip()[:200])
+            os.chmod(work / "ca.key", 0o600)
+            ca_crt, ca_key = work / "ca.crt", work / "ca.key"
+            notes.append("a new certificate authority was made (install its certificate on your devices)")
+        else:
+            ca_crt, ca_key = ca / "ca.crt", ca / "ca.key"
+        (work / "srv.cnf").write_text(_server_conf(hostname, dns, addrs))
+        r = run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(work / "key.pem"), "-out", str(work / "srv.csr"), "-config", str(work / "srv.cnf")])
+        if r.returncode != 0:
+            raise RuntimeError("could not make the server key: " + ((r.stderr or r.stdout) or "openssl failed").strip()[:200])
+        serial = "0x" + os.urandom(12).hex()
+        r = run(["openssl", "x509", "-req", "-in", str(work / "srv.csr"), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-out", str(work / "cert.pem"),
+                 "-days", str(server_days), "-sha256", "-extfile", str(work / "srv.cnf"), "-extensions", "v3_srv", "-set_serial", serial])
+        if r.returncode != 0:
+            raise RuntimeError("could not sign the server certificate: " + ((r.stderr or r.stdout) or "openssl failed").strip()[:200])
+        cert_pem, key_pem = clean_pem((work / "cert.pem").read_text(), (work / "key.pem").read_text())
+        note = install(cert_pem, key_pem, root, run, source="local-ca", info=want)
+        if made_ca:                                                  # only now (everything worked) does the new CA replace the old one
+            (work / "ca.crt").chmod(0o644)
+            os.replace(work / "ca.key", ca / "ca.key")
+            os.replace(work / "ca.crt", ca / "ca.crt")
+        notes.append(note)
+    except ValueError as e:
+        raise RuntimeError("certificate: " + str(e))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return "; ".join(notes) + f" (for {', '.join(dns + addrs)})"
+
+
+def mobileconfig(root=None, hostname=""):
+    """An Apple configuration profile (macOS, iOS, iPadOS) that installs the CA certificate. Unsigned; contains the PUBLIC certificate only."""
+    import plistlib
+    import uuid
+    der = ca_der(root)
+    if not der:
+        raise ValueError("there is no certificate authority yet")
+    fp = hashlib.sha256(der).hexdigest()
+    ns = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    name = f"SSC Server CA{' (' + hostname + ')' if hostname else ''}"
+    profile = {
+        "PayloadContent": [{"PayloadType": "com.apple.security.root", "PayloadVersion": 1, "PayloadIdentifier": f"org.ssc.server.ca.{fp[:12]}.cert",
+                            "PayloadUUID": str(uuid.uuid5(ns, "cert-" + fp)).upper(), "PayloadDisplayName": name, "PayloadCertificateFileName": "ssc-server-ca.cer",
+                            "PayloadContent": der}],
+        "PayloadType": "Configuration", "PayloadVersion": 1, "PayloadIdentifier": f"org.ssc.server.ca.{fp[:12]}", "PayloadUUID": str(uuid.uuid5(ns, "profile-" + fp)).upper(),
+        "PayloadDisplayName": name, "PayloadOrganization": "SSC Server", "PayloadRemovalDisallowed": False,
+        "PayloadDescription": "Lets this device trust the web address of your SSC Server (https). On iPhone and iPad also turn it on under Settings > General > About > Certificate Trust Settings."}
+    return plistlib.dumps(profile, fmt=plistlib.FMT_XML)
+
+
+def ca_download(fmt, root=None, hostname=""):
+    """-> (content type, file name, bytes) of the CA's public certificate in the given format. Raises ValueError."""
+    if fmt not in FORMATS:
+        raise ValueError("unknown format")
+    pem = ca_pem(root)
+    if not pem:
+        raise ValueError("there is no certificate authority yet")
+    ctype, name = FORMATS[fmt]
+    if fmt == "crt":
+        return ctype, name, pem.encode()
+    if fmt == "cer":
+        return ctype, name, ca_der(root)
+    return ctype, name, mobileconfig(root, hostname)

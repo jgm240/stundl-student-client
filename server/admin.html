@@ -36,10 +36,10 @@ label.filebtn{cursor:pointer;display:inline-flex;align-items:center}
 <script>
 const $=s=>document.querySelector(s),esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const api=async(p,b)=>{const r=await fetch(p,b===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});let j={};try{j=await r.json()}catch(e){}
-  if(r.status===403||r.status===401){location.href="/";throw 0}if(!r.ok){throw new Error(j.error||("HTTP "+r.status))}return j};
+  if(r.status===403||r.status===401){location.href="/";throw 0}if(!r.ok){const e=new Error(j.error||("HTTP "+r.status));e.code=j.code;throw e}return j};
 const say=(t,ok=true)=>{const m=$("#msg");m.className="msg "+(ok?"ok":"err");m.textContent=t;if(ok)setTimeout(()=>m.className="msg",5000)};
 const run=async(f,okmsg)=>{try{await f();if(okmsg)say(okmsg);await show(tab)}catch(e){if(e)say(e.message,false)}};
-let S=null,C=null,tab="Overview";const TABS=["Overview","Accounts","Children","Spaces","Network","Web & links","SSH","Power","System","Terminal","Notifications","WebUntis","Activity"];
+let S=null,C=null,tab="Overview";const TABS=["Overview","Accounts","Children","Spaces","Network","Web & links","SSH","Power","System","Terminal","Files","Notifications","WebUntis","Activity"];
 const when=t=>t?new Date(t*1000).toLocaleString("en-GB"):"never";
 async function logout(){await api("/api/logout",{});location.href="/"}
 async function show(t){tab=t;[S,C]=await Promise.all([api("/api/admin/status"),api("/api/admin/config")]);
@@ -194,6 +194,20 @@ Terminal:async()=>{const T=await api("/api/admin/terminal/status");
   <p class="sub">The shell runs as the Linux user <code>${esc(T.name)}</code>; <code>sudo</code> asks for that user's Linux password. A session ends after ${T.idle_minutes} idle minutes. Opening and closing is written to <b>Activity</b>. ${T.active} open now.</p></div>
   <div class="row"><label class="sub" style="display:inline-flex;gap:8px;align-items:center">Password to turn it off <input id="tpw2" type="password" autocomplete="current-password"></label><button class="b d" onclick="termSwitch(false)">Turn the terminal off</button></div>`}
  return `<h1>Terminal</h1><p class="sub">A shell on this machine, in your browser - for server administrators only.</p>${body}`},
+Files:async()=>{const T=await api("/api/admin/files/status");FM.st=T;
+ const warn=(x)=>`<div class="card" style="border-color:var(--warn)"><b>⚠️</b> ${x}</div>`;
+ let body="";
+ if(!T.enabled){body=`<div class="card"><p class="sub" style="margin-top:0">The file manager is <b>switched off</b>. When it is on, you can browse, view, edit, upload, download, rename and delete files on this machine - as your own Linux account <code>${esc(T.name)}</code>. For places only root may touch it asks for your password again and gives you root access for a few minutes. That is a lot of power through a web page, so it is off until you decide.</p>
+  ${!T.secure?warn("This page is on <b>plain HTTP</b>: your password and your files would travel unencrypted on this network. Turn on HTTPS under Web & links, or accept it below."):""}
+  <div class="row"><div><label>Your password, to confirm</label><input id="fpw" type="password" autocomplete="current-password"></div>
+  ${!T.secure?`<label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" id="fah" ${T.allow_http?"checked":""}> I understand, allow it over plain HTTP</label>`:""}<button class="b p" onclick="fmSwitch(true)">Turn the file manager on</button></div></div>`}
+ else if(!T.open){body=`${!T.helper?warn("The file manager helper's socket is not open (<code>systemctl status ssc-files.socket</code>). It opens a few seconds after the file manager is switched on."):""}
+  <div class="card"><div class="row"><div><label>Your password (asked to open it, and again for root access)</label><input id="fpw" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')fmOpen()"></div>
+  <button class="b p" onclick="fmOpen()" ${T.helper?"":"disabled"}>Open the file manager as ${esc(T.name)}</button></div>
+  <p class="sub">Works as the Linux user <code>${esc(T.name)}</code>: what that user may do. The session ends after ${T.idle_minutes} idle minutes. Everything that changes something is written to <b>Activity</b>.</p></div>
+  <div class="row"><label class="sub" style="display:inline-flex;gap:8px;align-items:center">Password to turn it off <input id="fpw2" type="password" autocomplete="current-password"></label><button class="b d" onclick="fmSwitch(false)">Turn the file manager off</button></div>`}
+ else{body=`<div id="fmbar"></div><div id="fmlist" class="card"></div><div id="fmed"></div>`;setTimeout(()=>fmGo(FM.path||T.home),0)}
+ return `<h1>Files</h1><p class="sub">Browse and change files on this machine - for server administrators only.</p>${body}`},
 Notifications:async()=>{const [m,h]=[await api("/api/admin/mail"),C.health];const M=C.mail,kinds={timetable:"Timetable changes (cancelled, room, substitute)",homework:"New homework",exam:"New exams",grade:"New grades"};
  return `<h1>Notifications</h1><p class="sub">The server can e-mail what changes at school, a daily summary, and warnings about the machine itself.</p>
  <h2>E-mail</h2><div class="card"><div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("me",M.enabled)} Send e-mails</label></div>
@@ -294,26 +308,101 @@ async function termOpen(){const pw=$("#tpw").value;if(!pw)return say("Enter your
  const resize=()=>{try{fit.fit();if(ws.readyState===1)ws.send(JSON.stringify({t:"resize",rows:term.rows,cols:term.cols}))}catch(e){}};
  window.addEventListener("resize",resize);TERM.off=()=>window.removeEventListener("resize",resize)}
 function termClose(quiet){if(TERM){try{TERM.ws.close()}catch(e){}try{TERM.off&&TERM.off()}catch(e){}TERM=null}if(!quiet&&$("#tmsg"))$("#tmsg").textContent="Closed."}
-const certCard=T=>{const s=T.settings,src={"self-signed":"Self-signed (made on this machine)",custom:"Your own certificate",letsencrypt:"Let's Encrypt"}[T.source]||T.source,exp=T.days_left!=null?` · ${T.days_left} days left`:"";
+const certCard=T=>{const s=T.settings,src={"self-signed":"Self-signed (made on this machine)","local-ca":"Your own CA on this server (devices trust it once installed)",custom:"Your own certificate",letsencrypt:"Let's Encrypt"}[T.source]||T.source,exp=T.days_left!=null?` · ${T.days_left} days left`:"";
  return `<h2>Certificate</h2><div class="card"><div class="kv"><span>In use</span><b>${esc(src)}${T.self_signed?" (browsers warn about it)":""}</b></div>
  <div class="kv"><span>For</span><b>${esc(T.subject||(T.present?"-":"none yet"))}</b></div><div class="kv"><span>Issued by</span><b>${esc(T.issuer||"-")}</b></div>
  <div class="kv"><span>Valid until</span><b>${esc(T.not_after||"-")}${exp}</b></div>${T.fingerprint?`<div class="kv"><span>Fingerprint</span><b style="word-break:break-all;font-size:12px">${esc(T.fingerprint)}</b></div>`:""}
  <p class="sub">HTTPS is ${T.mode==="off"?"off - the certificate is used once you turn it on above":"on"}. ${T.secure_request?"You are using HTTPS now.":"You are on plain HTTP now - certificates and keys you send from this page travel unencrypted; use the console (<code>ssconfig https cert</code>) or open this page over HTTPS first."}</p>
  <div class="row"><label>Your password (to change the certificate)</label><input id="cpw" type="password" autocomplete="current-password"></div>
+ <h2 style="margin:14px 2px 8px">Generate a certificate your devices trust (your own CA)</h2>
+ <p class="sub" style="margin-top:0">Makes a small private certificate authority on this server and issues the server's certificate from it. You install the authority's <b>public</b> certificate once on each device - then <code>https://</code> works there without any warning. The private keys stay on the server and are never downloaded. The authority can only vouch for local names and private addresses (<code>.local</code>, <code>.lan</code>, 192.168.x.x ...), so even a stolen copy could not impersonate a real website.</p>
+ <div class="row"><button class="b p" onclick="certLocal(false)">${T.ca&&T.ca.present?"Issue the server certificate again (keep my CA)":"Generate certificate"}</button>${T.ca&&T.ca.present?`<button class="b d" onclick="if(confirm('Make a NEW certificate authority? Every device has to install the new one again.'))certLocal(true)">New CA…</button>`:""}</div>
+ ${T.ca&&T.ca.present?`<div class="kv"><span>Your CA</span><b>${esc(T.ca.subject||"")}</b></div><div class="kv"><span>CA fingerprint (SHA-256)</span><b style="word-break:break-all;font-size:12px">${esc(T.ca.fingerprint)}</b></div>
+ <div class="kv"><span>CA valid until</span><b>${esc(T.ca.not_after||"-")}${T.ca.days_left!=null?` · ${T.ca.days_left} days left`:""}</b></div>
+ <h2 style="margin:12px 2px 8px">Download the CA certificate for your device</h2>
+ <div class="row"><a class="b p" href="/api/admin/tls/ca?format=mobileconfig" style="text-decoration:none"> iPhone / iPad / Mac (profile)</a><a class="b" href="/api/admin/tls/ca?format=cer" style="text-decoration:none">macOS / Windows (.cer)</a><a class="b" href="/api/admin/tls/ca?format=crt" style="text-decoration:none">Android / Linux / other (.crt)</a></div>
+ <details style="margin:8px 0"><summary class="sub" style="cursor:pointer">How to install it on each system</summary>
+ <p class="sub"><b>iPhone / iPad:</b> open the <code>.mobileconfig</code> file on the device (AirDrop, Mail, Files, or the link below). Settings → <i>Profile Downloaded</i> → Install. <b>Then</b> Settings → General → About → <i>Certificate Trust Settings</i> → switch on <i>SSC Server CA</i> (iOS needs this second step).<br>
+ <b>Mac:</b> double-click the <code>.mobileconfig</code> (or <code>.cer</code>) → System Settings → Privacy &amp; Security → Profiles → Install. With a <code>.cer</code>: Keychain Access → open it → set <i>Always Trust</i> for SSL.<br>
+ <b>Windows:</b> double-click the <code>.cer</code> → Install Certificate → Local Machine → <i>Trusted Root Certification Authorities</i>.<br>
+ <b>Android:</b> Settings → Security → Encryption &amp; credentials → Install a certificate → <i>CA certificate</i> → pick the <code>.crt</code>. (Chrome trusts it; some apps ignore user certificates.)<br>
+ <b>Linux:</b> copy the <code>.crt</code> to <code>/usr/local/share/ca-certificates/</code>, then <code>sudo update-ca-certificates</code>. <b>Firefox</b> has its own list: Settings → Privacy &amp; Security → View Certificates → Authorities → Import.<br>
+ <b>Check:</b> the device shows the certificate's fingerprint in its details - it must equal the fingerprint above. Only install a CA you made yourself.</p></details>
+ <div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("cap",T.settings.ca_public)} Let devices on this network download it without signing in</label><button class="b" onclick="certPublic()">Save</button></div>
+ ${T.settings.ca_public?`<p class="sub">Open this on the device: <code>http://${esc(location.hostname)}:${C.web.port}/ssc-ca/ssc-server-ca.mobileconfig</code> (iPhone / Mac) or <code>.../ssc-server-ca.crt</code> (others). It is the public certificate only. Compare the fingerprint above before trusting it; switch this off again when all devices are done.</p>`:""}`:""}
  <h2 style="margin:14px 2px 8px">Let's Encrypt (a real, trusted certificate)</h2>
  <div class="row"><div><label>Domain of this server</label><input id="led" placeholder="school.example.org" value="${esc(s.domain)}"></div><div><label>E-mail (expiry notices)</label><input id="lem" placeholder="you@example.org" value="${esc(s.email)}"></div>
  <label style="display:inline-flex;gap:6px;align-items:center;color:var(--text)">${chk("les",s.staging)} test run (staging, not trusted)</label><button class="b p" onclick="certLe()">Get the certificate</button></div>
  ${T.certbot===false?`<p class="sub" style="color:var(--bad)">certbot is not installed on this machine, so Let's Encrypt is not available here (the SSC Server image includes it; <code>apt install certbot</code> otherwise).</p>`:""}
- <p class="sub">Needs a real domain name that points to this server, and port 80 from the internet must reach this web service (forward port 80 to port ${C.web.port}). Renewed automatically every night. Not tested here against Let's Encrypt itself.</p>
+ <p class="sub">Needs a real domain name that points to this server, and port 80 <b>from the internet</b> must reach this web service (forward port 80 to port ${C.web.port}) - so it does not work for a server that is only reachable inside your own network (use your own certificate there). Renewed automatically every night. Not tested here against Let's Encrypt itself.</p>
  <h2 style="margin:14px 2px 8px">Your own certificate</h2>
  <div class="row"><div style="flex:1"><label>Certificate (with its chain), PEM</label><textarea id="cc" rows="4" style="width:100%;font:12px ui-monospace,monospace" placeholder="-----BEGIN CERTIFICATE-----"></textarea></div></div>
  <div class="row"><div style="flex:1"><label>Private key, PEM (without a passphrase)</label><textarea id="ck" rows="4" style="width:100%;font:12px ui-monospace,monospace" placeholder="-----BEGIN PRIVATE KEY-----"></textarea></div></div>
  <div class="row"><button class="b p" onclick="certCustom()">Use this certificate</button><button class="b" onclick="certSelf()">Go back to the self-signed one</button></div></div>`};
 async function certCall(path,body){const pw=$("#cpw").value;if(!pw)return say("Enter your password first.",false);
  try{await api("/api/admin/tls/"+path,{...body,password:pw});$("#cpw").value="";if($("#ck"))$("#ck").value="";say("Requested - applying (a certificate from Let's Encrypt can take a minute). Check Overview → last system change.");setTimeout(()=>show("Web & links"),4000)}catch(e){say(e.message,false)}}
+const certLocal=(nw)=>certCall("localca",{new_ca:!!nw});
+async function certPublic(){const pw=$("#cpw").value;if(!pw)return say("Enter your password first (the box under Certificate).",false);
+ try{await api("/api/admin/tls/capublic",{enabled:$("#cap").checked,password:pw});$("#cpw").value="";say("Saved.");show("Web & links")}catch(e){say(e.message,false)}}
 const certLe=()=>certCall("letsencrypt",{domain:$("#led").value,email:$("#lem").value,staging:$("#les").checked});
 const certCustom=()=>certCall("custom",{cert:$("#cc").value,key:$("#ck").value});
 const certSelf=()=>{if(confirm("Replace the certificate by a new self-signed one?"))certCall("selfsigned",{})};
+const FM={st:null,path:"",entries:[]};
+const fmSize=n=>n==null?"":n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":n<1073741824?(n/1048576).toFixed(1)+" MB":(n/1073741824).toFixed(2)+" GB";
+const fmWhen=t=>t?new Date(t*1000).toLocaleString("en-GB",{dateStyle:"short",timeStyle:"short"}):"";
+const fmMode=m=>{const r="rwxrwxrwx";let s="";for(let i=0;i<9;i++)s+=(m&(1<<(8-i)))?r[i]:"-";return s+" "+m.toString(8).padStart(3,"0")};
+const fmJoin=(d,n)=>(d==="/"?"":d)+"/"+n;
+function askPassword(msg){return new Promise(res=>{const o=document.createElement("div");o.style.cssText="position:fixed;inset:0;background:rgba(5,8,16,.55);z-index:90;display:grid;place-items:center";
+ o.innerHTML=`<div class="card" style="max-width:420px;width:calc(100% - 32px)"><p style="margin-top:0">${esc(msg)}</p><input type="password" id="apw" autocomplete="current-password" style="width:100%"><div class="row" style="justify-content:flex-end"><button class="b" id="acan">Cancel</button><button class="b p" id="aok">Continue</button></div></div>`;
+ document.body.appendChild(o);const i=o.querySelector("#apw"),done=v=>{o.remove();res(v)};i.focus();o.querySelector("#aok").onclick=()=>done(i.value);o.querySelector("#acan").onclick=()=>done(null);
+ i.onkeydown=e=>{if(e.key==="Enter")done(i.value);if(e.key==="Escape")done(null)}})}
+async function fmGuard(run){try{return await run(false)}catch(e){
+  if(e&&(e.code==="EEXPIRED"||e.code==="ETICKET")){say("The file manager session ended - open it again.",false);show("Files");throw 0}
+  if(e&&e.code==="EACCES"){
+   if(!(FM.st&&FM.st.elevated)){const pw=await askPassword("This needs administrator rights (root). Enter your password to continue as root for "+((FM.st&&FM.st.elevate_minutes)||5)+" minutes.");if(!pw)throw 0;
+    try{await api("/api/admin/files/elevate",{password:pw})}catch(e2){say(e2.message,false);throw 0}FM.st=await api("/api/admin/files/status");fmBar()}
+   return await run(true)}
+  throw e}}
+const fmApi=(op,body)=>fmGuard(el=>api("/api/admin/files/"+op,{...body,elevated:el}));
+const fmErr=async r=>{const j=await r.json().catch(()=>({}));const e=new Error(j.error||("HTTP "+r.status));e.code=j.code;return e};
+function fmBar(){const T=FM.st||{};const el=T.elevated?`<span class="tag" style="background:var(--warn);color:#fff">🔓 root access until ${new Date(T.elevated_until*1000).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"})}</span> <button class="b" onclick="fmDrop()">Drop root</button>`:`<button class="b" onclick="fmRoot()">Use root access…</button>`;
+ const b=document.getElementById("fmbar");if(!b)return;
+ b.innerHTML=`<div class="card"><div class="row"><button class="b" onclick="fmGo(FM.parent||'/')" ${FM.path==="/"?"disabled":""}>↑ Up</button><button class="b" onclick="fmGo(FM.st.home)">Home</button><input id="fmp" value="${esc(FM.path)}" style="flex:1;min-width:180px;font-family:ui-monospace,monospace" onkeydown="if(event.key==='Enter')fmGo(this.value)"><button class="b" onclick="fmGo($('#fmp').value)">Go</button><button class="b" onclick="fmGo(FM.path)">Refresh</button></div>
+ <div class="row"><button class="b" onclick="fmMkdir()">New folder</button><label class="b filebtn">Upload<input type="file" multiple style="display:none" onchange="fmUploadFiles(this.files);this.value=''"></label>${el}<span style="flex:1"></span><span class="sub">as ${esc(T.user||"")}</span><button class="b" onclick="fmClose()">Close</button></div></div>`}
+async function fmGo(path){try{const r=await fmApi("list",{path});FM.path=r.path;FM.parent=r.parent;FM.entries=r.entries;FM.st=await api("/api/admin/files/status");fmBar();fmDraw(r)}catch(e){if(e)say(e.message,false)}}
+function fmDraw(r){const L=document.getElementById("fmlist");if(!L)return;
+ const rows=FM.entries.map((e,i)=>`<tr><td>${e.type==="dir"?"📁":e.type==="link"?"🔗":e.type==="file"?"📄":"▫️"} ${e.type==="dir"?`<a href="#" onclick="fmAct('open',${i});return false">${esc(e.name)}</a>`:esc(e.name)}${e.link?` <small class="sub">→ ${esc(e.link)}</small>`:""}</td>
+  <td>${fmSize(e.size)}</td><td>${fmWhen(e.mtime)}</td><td><code style="font-size:11px">${fmMode(e.mode)}</code></td><td>${esc(e.owner)}:${esc(e.group)}</td>
+  <td style="text-align:right;white-space:nowrap">${e.type==="file"?`<button class="b" onclick="fmAct('edit',${i})">Edit</button><button class="b" onclick="fmAct('download',${i})">Download</button>`:""}<button class="b" onclick="fmAct('rename',${i})">Rename</button><button class="b" onclick="fmAct('copy',${i})">Copy</button><button class="b" onclick="fmAct('chmod',${i})">Mode</button><button class="b" onclick="fmAct('chown',${i})">Owner</button><button class="b d" onclick="fmAct('delete',${i})">Delete</button></td></tr>`).join("");
+ L.innerHTML=`<table><tr><th>Name</th><th>Size</th><th>Modified</th><th>Mode</th><th>Owner</th><th></th></tr>${rows||"<tr><td colspan=6 class='sub'>Empty.</td></tr>"}</table>${r.truncated?"<p class='sub'>Only the first entries are shown.</p>":""}`}
+async function fmAct(kind,i){const e=FM.entries[i],p=fmJoin(FM.path,e.name);try{
+ if(kind==="open")return fmGo(p);
+ if(kind==="edit")return fmEdit(p);
+ if(kind==="download")return fmDownload(p,e.name);
+ if(kind==="rename"){const n=prompt("New name:",e.name);if(!n||n===e.name)return;await fmApi("rename",{src:p,dst:fmJoin(FM.path,n)})}
+ else if(kind==="copy"){const n=prompt("Name of the copy:",e.name+" copy");if(!n)return;await fmApi("copy",{src:p,dst:fmJoin(FM.path,n)})}
+ else if(kind==="chmod"){const m=prompt("New mode (octal, like 644 or 755):",e.mode.toString(8));if(!m)return;await fmApi("chmod",{path:p,mode:m})}
+ else if(kind==="chown"){const o=prompt("New owner (empty = keep):",e.owner);if(o===null)return;const g=prompt("New group (empty = keep):",e.group);if(g===null)return;await fmApi("chown",{path:p,owner:o===e.owner?"":o,group:g===e.group?"":g})}
+ else if(kind==="delete"){if(!confirm((e.type==="dir"?"Delete the folder "+e.name+" and EVERYTHING in it?":"Delete "+e.name+"?")+"\nThis can't be undone."))return;await fmApi("delete",{path:p,recursive:e.type==="dir"})}
+ say("Done");fmGo(FM.path)}catch(er){if(er)say(er.message,false)}}
+async function fmMkdir(){const n=prompt("Name of the new folder:");if(!n)return;try{await fmApi("mkdir",{path:fmJoin(FM.path,n)});fmGo(FM.path)}catch(e){if(e)say(e.message,false)}}
+async function fmEdit(p){try{const r=await fmApi("read",{path:p});const D=document.getElementById("fmed");FM.ed={path:p,mtime:r.mtime};
+ D.innerHTML=`<h2>${esc(p)}</h2><div class="card"><textarea id="fmt" spellcheck="false" style="width:100%;height:420px;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre;tab-size:4"></textarea><div class="row"><button class="b p" onclick="fmSave()">Save</button><button class="b" onclick="document.getElementById('fmed').innerHTML=''">Close editor</button><span class="sub">${fmSize(r.size)} · mode ${r.mode.toString(8)}</span></div></div>`;
+ document.getElementById("fmt").value=r.text;D.scrollIntoView({behavior:"smooth"})}catch(e){if(e)say(e.message,false)}}
+async function fmSave(){try{const r=await fmApi("write",{path:FM.ed.path,text:document.getElementById("fmt").value,expect_mtime:FM.ed.mtime});FM.ed.mtime=r.mtime;say("Saved");fmGo(FM.path)}catch(e){if(e)say(e.message,false)}}
+async function fmDownload(p,name){try{await fmGuard(async el=>{const r=await fetch("/api/admin/files/download?path="+encodeURIComponent(p)+"&elevated="+(el?1:0));if(!r.ok)throw await fmErr(r);
+ const b=await r.blob(),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),15000)})}catch(e){if(e)say(e.message,false)}}
+async function fmUploadFiles(files){for(const f of files){let over=false;try{say("Uploading "+f.name+"…");
+ const send=el=>fmGuard(async el2=>{const r=await fetch("/api/admin/files/upload?dir="+encodeURIComponent(FM.path)+"&name="+encodeURIComponent(f.name)+"&overwrite="+(over?1:0)+"&elevated="+(el2?1:0),{method:"POST",headers:{"X-SSC-File":"1"},body:f});if(!r.ok)throw await fmErr(r);return r.json()});
+ try{await send()}catch(e){if(e&&e.code==="EEXIST"&&confirm("A file named "+f.name+" exists. Replace it?")){over=true;await send()}else throw e}
+ say("Uploaded "+f.name)}catch(e){if(e)say(e.message,false)}}fmGo(FM.path)}
+async function fmRoot(){const pw=await askPassword("Enter your password to use root access for "+((FM.st&&FM.st.elevate_minutes)||5)+" minutes.");if(!pw)return;try{await api("/api/admin/files/elevate",{password:pw});FM.st=await api("/api/admin/files/status");fmBar();say("Root access is on.")}catch(e){say(e.message,false)}}
+async function fmDrop(){await api("/api/admin/files/drop",{});FM.st=await api("/api/admin/files/status");fmBar();say("Root access dropped.")}
+async function fmClose(){await api("/api/admin/files/close",{});FM.path="";show("Files")}
+async function fmOpen(){const pw=$("#fpw").value;if(!pw)return say("Enter your password.",false);try{await api("/api/admin/files/open",{password:pw});$("#fpw").value="";FM.path="";show("Files")}catch(e){say(e.message,false)}}
+async function fmSwitch(on){const pw=(document.getElementById(on?"fpw":"fpw2")||{}).value||"";if(!pw)return say("Enter your password to confirm.",false);
+ if(on&&!confirm("Turn the file manager on? A server administrator who knows the password can then change files on this machine."))return;
+ try{const body={enabled:on,password:pw};if(on&&$("#fah"))body.allow_http=$("#fah").checked;await api("/api/admin/files/enable",body);say(on?"The file manager is on.":"The file manager is off.");setTimeout(()=>show("Files"),on?3000:300)}catch(e){say(e.message,false)}}
 function newpw(n){const p=prompt("New password for "+n+":");if(p)run(()=>api("/api/admin/accounts/password",{name:n,password:p}),"Password changed")}
 function saveSections(){const g=r=>[...document.querySelectorAll(`input[data-r=${r}]:checked`)].map(i=>i.value);cfg({sections:{guest:g("guest"),user:g("user")}},"Saved")}
 function saveNet(){cfg({network:{hostname:$("#hn").value,mode:$("#nm").value,interface:$("#if").value,address:$("#ad")?$("#ad").value:"",gateway:$("#gw")?$("#gw").value:"",dns:($("#dn")?$("#dn").value:"")}},"Saved - applying…")}

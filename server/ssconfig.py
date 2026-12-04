@@ -17,7 +17,8 @@
   ssconfig profile list|add|rename|remove     several children / schools (WebUntis keys): ssconfig untis --profile ID
   ssconfig space list|add|rename|remove|admin|student   separate parts of the server, each with its own administrators and students
   ssconfig terminal on|off|status   a shell in the Admin Panel (server administrators)
-  ssconfig https status|off|on|both|redirect|cert|letsencrypt|selfsigned|renew   HTTPS: HTTP and HTTPS together, redirect, real certificates
+  ssconfig files on|off|status      a file manager in the Admin Panel (server administrators; root access asks for the password again)
+  ssconfig https status|off|on|both|redirect|cert|letsencrypt|localca|capublic|selfsigned|renew   HTTPS: HTTP and HTTPS together, redirect, certificates
   ssconfig autoupdate on [HH:MM]|off|status   install new releases by itself, with roll-back
   ssconfig account limits NAME [--expires DATE] [--sections ..] [--children ..]
   ssconfig backup [FILE] | restore FILE    save / put back the settings
@@ -101,6 +102,8 @@ def changed(old, new):
     parts = [k for k in ("network", "ssh", "firewall", "web", "links", "console", "power", "schedule") if old[k] != new[k]]
     if old["terminal"]["enabled"] != new["terminal"]["enabled"]:
         parts.append("terminal")
+    if old["files"]["enabled"] != new["files"]["enabled"]:
+        parts.append("files")
     if old["tls"] != new["tls"] and "tls" not in parts:
         parts.append("tls")
     if (old["wifi"] != new["wifi"] or old["power"]["wol"] != new["power"]["wol"]) and "network" not in parts:
@@ -619,6 +622,29 @@ def cmd_terminal(args):
     return 0
 
 
+def cmd_files(args):
+    """ssconfig files on [--yes] | off | status   the Admin Panel's file manager (server administrators; password to open it, again for root access)"""
+    sub = args[0] if args else "status"
+    cfg = serverconf.load()
+    fl = cfg["files"]
+    if sub == "on":
+        plain = not cfg["web"]["https"] and not cfg["web"]["https_port"]
+        warn = ("\nHTTPS is off: your password and your files would travel unencrypted over this network (ssconfig https both turns HTTPS on without giving up HTTP)." if plain else "")
+        if "--yes" not in args and input("A server administrator who signs in to the Admin Panel and knows the password can then browse and change files on this machine -"
+                                         " as their own Linux user, and as root after entering the password again." + warn + "\nTurn the file manager on? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return 1
+        _change(lambda c: c["files"].update(enabled=True, allow_http=True if plain or fl["allow_http"] else False))
+        return 0
+    if sub == "off":
+        _change(lambda c: c["files"].update(enabled=False))
+        return 0
+    print("File manager:", "ON" if fl["enabled"] else "off", f"| session ends after {fl['idle_minutes']} idle minutes | root access lasts {fl['elevate_minutes']} minutes",
+          "| allowed over plain HTTP (!)" if fl["allow_http"] else "")
+    print("Change the times:  ssconfig set files.idle_minutes 30   /   ssconfig set files.elevate_minutes 10")
+    return 0
+
+
 def cmd_untis(_=None):
     import untis_direct
     print("Paste the Untis Mobile link (untis://setschool?...), or just press Enter to type the four values one by one.")
@@ -1006,11 +1032,20 @@ def _change(mutator):
     return new
 
 
+def _restart_web():
+    try:
+        subprocess.run(["systemctl", "restart", "ssc-server"], timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("The web service could not be restarted (" + str(e) + "); restart it to use the new certificate.")
+
+
 def cmd_https(args):
     """ssconfig https status | off | on | both [PORT] | redirect on|off | selfsigned | cert FULLCHAIN KEY | letsencrypt DOMAIN EMAIL [--staging] | renew
        off: HTTP only | on: HTTPS only on the web port | both: HTTP on the web port AND HTTPS on its own port (default 8443)
        redirect: in 'both' mode send HTTP visitors to the HTTPS address
-       cert / letsencrypt / selfsigned: which certificate HTTPS uses (browsers trust the first two)"""
+       cert / letsencrypt / localca / selfsigned: which certificate HTTPS uses (browsers trust the first three)
+       localca [--new-ca]: your own CA on this server issues it; install the CA once on each device (then no warnings)
+       capublic on|off: let devices download the CA certificate (http://server:port/ssc-ca/...) without signing in"""
     import tls
     sub, rest = (args[0], args[1:]) if args else ("status", [])
     try:
@@ -1026,6 +1061,20 @@ def cmd_https(args):
         elif sub == "selfsigned":
             _change(lambda c: c["tls"].update(source="self-signed"))
             apply_parts(["tls"])
+        elif sub == "localca":
+            flag = serverconf.state_dir() / "apply" / "tls-newca"
+            flag.parent.mkdir(parents=True, exist_ok=True)
+            if "--new-ca" in rest:
+                flag.write_text("1")
+            else:
+                flag.unlink(missing_ok=True)
+            fix_owner()
+            _change(lambda c: c["tls"].update(source="local-ca"))
+            apply_parts(["tls"])
+            print("Install the CA certificate on your devices: Admin Panel → Web & links → Certificate (macOS, iOS, Windows, Android, Linux), "
+                  "or copy /etc/ssc/ca/ca.crt (public; the key next to it stays on the server).")
+        elif sub == "capublic" and rest[:1] in (["on"], ["off"]):
+            _change(lambda c: c["tls"].update(ca_public=rest[0] == "on"))
         elif sub == "cert" and len(rest) == 2:
             cert, key = tls.clean_pem(Path(rest[0]).read_text(), Path(rest[1]).read_text())
             import tempfile
@@ -1043,16 +1092,26 @@ def cmd_https(args):
             print("Let's Encrypt must reach this server: the domain has to point here and port 80 from the internet must reach the web port.")
         elif sub == "renew":
             cfg = serverconf.load()
-            if cfg["tls"]["source"] != "letsencrypt":
-                print("The certificate does not come from Let's Encrypt.")
+            if cfg["tls"]["source"] not in ("letsencrypt", "local-ca"):
+                print("The certificate does not come from Let's Encrypt or your own CA.")
                 return 0
             if os.geteuid() != 0 and not os.environ.get("SSC_ROOT"):
                 print("renewing needs root")
                 return 1
+            if cfg["tls"]["source"] == "local-ca":
+                try:
+                    ips = [a.split("/")[0] for _, a in serverconf.parse_ip_json(subprocess.run(["ip", "-j", "-4", "addr"], capture_output=True, text=True).stdout or "[]")]
+                except (OSError, ValueError):
+                    ips = []
+                note = tls.local_ca(cfg["network"]["hostname"], ips, lambda c: subprocess.run(c, capture_output=True, text=True))
+                print(note)
+                if "still good" not in note:
+                    _restart_web()
+                return 0
             note, did = tls.letsencrypt(cfg["tls"]["domain"], cfg["tls"]["email"], cfg["tls"]["staging"], renew=True)
             print(note)
             if did:
-                subprocess.run(["systemctl", "restart", "ssc-server"])
+                _restart_web()
             return 0
         elif sub != "status":
             print(cmd_https.__doc__)
@@ -1064,6 +1123,9 @@ def cmd_https(args):
     d = tls.describe()
     print("HTTPS:", {"off": "off (HTTP only)", "only": "only (HTTP is not served)", "both": f"HTTP and HTTPS (HTTPS on port {cfg['web']['https_port']})"}[serverconf.https_mode(cfg)],
           "| redirect HTTP to HTTPS:", "on" if cfg["web"]["redirect_https"] else "off")
+    ca = tls.ca_info()
+    if ca["present"]:
+        print("Your own CA:", ca["subject"], "| fingerprint (SHA-256):", ca["fingerprint"], "| device downloads without sign-in:", "on" if cfg["tls"]["ca_public"] else "off")
     print("Certificate source:", cfg["tls"]["source"], f"({cfg['tls']['domain']})" if cfg["tls"]["domain"] else "", "| certificate:", "present" if d["present"] else "not made yet")
     info = tls.details()
     if info["subject"]:
@@ -1171,6 +1233,8 @@ def main(argv=None):
             return cmd_https(rest)
         if c == "terminal":
             return cmd_terminal(rest)
+        if c == "files":
+            return cmd_files(rest)
         if c == "autoupdate":
             return cmd_autoupdate(rest)
         if c == "backup":

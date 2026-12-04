@@ -198,13 +198,19 @@ def apply_part(part, cfg, root=None, run=_run):
             elif tl["source"] == "letsencrypt":
                 note, _changed = tls.letsencrypt(tl["domain"], tl["email"], tl["staging"], root, run)
                 notes.append(note)
+            elif tl["source"] == "local-ca":
+                flag = serverconf.state_dir() / "apply" / "tls-newca"
+                new_ca = flag.exists()
+                ips = [a.split("/")[0] for _, a in serverconf.parse_ip_json(run(["ip", "-j", "-4", "addr"]).stdout)]
+                notes.append(tls.local_ca(cfg["network"]["hostname"], ips, run, root, new_ca=new_ca, force=True))
+                flag.unlink(missing_ok=True)
             else:
                 ips = [a.split("/")[0] for _, a in serverconf.parse_ip_json(run(["ip", "-j", "-4", "addr"]).stdout)]
                 notes.append(tls.generate(cfg["network"]["hostname"], ips, run, root, force=True))
         except ValueError as e:
             raise RuntimeError("certificate: " + str(e))
         sysd = root / "etc/systemd/system"
-        if tl["source"] == "letsencrypt":
+        if tl["source"] in ("letsencrypt", "local-ca"):
             for name, text in tls.RENEW_UNITS.items():
                 _write(root, f"etc/systemd/system/{name}", text)
             run(["systemctl", "daemon-reload"])
@@ -235,6 +241,23 @@ def apply_part(part, cfg, root=None, run=_run):
             (root / "etc/systemd/system" / name).unlink(missing_ok=True)
         run(["systemctl", "daemon-reload"])
         return ["terminal off: helper socket closed, open sessions ended"]
+    if part == "files":
+        import fm_helper
+        if cfg["files"]["enabled"]:
+            for name, text in fm_helper.UNITS.items():
+                _write(root, f"etc/systemd/system/{name}", text)
+            fm_helper.load_key(root)                                                  # the ticket key, in a root-only folder
+            run(["systemctl", "daemon-reload"])
+            r = run(["systemctl", "enable", "--now", "ssc-files.socket"])
+            if r.returncode != 0:
+                raise RuntimeError("files: could not open the helper socket: " + (r.stderr or r.stdout).strip()[:150])
+            return ["file manager on: helper socket /run/ssc-files.sock open"]
+        run(["systemctl", "disable", "--now", "ssc-files.socket"])
+        run(["systemctl", "stop", "ssc-files@*.service"])
+        for name in fm_helper.UNITS:
+            (root / "etc/systemd/system" / name).unlink(missing_ok=True)
+        run(["systemctl", "daemon-reload"])
+        return ["file manager off: helper socket closed"]
     if part == "update":
         import updater
         opt = str(serverconf.system_root() / "opt/ssc")
@@ -296,9 +319,12 @@ def apply_part(part, cfg, root=None, run=_run):
         notes = []
         if part == "web" and (cfg["web"]["https"] or cfg["web"]["https_port"]):
             import tls
-            if cfg["tls"]["source"] == "self-signed":
+            if cfg["tls"]["source"] in ("self-signed", "local-ca"):
                 ips = [a.split("/")[0] for _, a in serverconf.parse_ip_json(run(["ip", "-j", "-4", "addr"]).stdout)]
-                notes.append(tls.generate(cfg["network"]["hostname"], ips, run, root))
+                if cfg["tls"]["source"] == "local-ca":
+                    notes.append(tls.local_ca(cfg["network"]["hostname"], ips, run, root))        # issued again only if the names changed or it is nearly due
+                else:
+                    notes.append(tls.generate(cfg["network"]["hostname"], ips, run, root))
             elif not tls.exists(root):
                 raise RuntimeError("web: HTTPS is on but there is no certificate yet - install one under Web & links → Certificate")
         run(["systemctl", "restart", "ssc-server"])
@@ -342,7 +368,7 @@ def wake_epoch(spec, now=None):
 
 
 POWER_WAKE_RE = re.compile(r"^poweroff-wake:(\d{2}:\d{2}|\+\d{1,5})$")
-ORDER = ("network", "firewall", "ssh", "console", "power", "schedule", "tls", "web", "links", "terminal", "update")
+ORDER = ("network", "firewall", "ssh", "console", "power", "schedule", "tls", "web", "links", "terminal", "files", "update")
 
 
 def apply(parts, cfg=None, root=None, run=_run):

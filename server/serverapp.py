@@ -141,7 +141,14 @@ def collect_alerts(cfg):
                 lasts.append(max((t for t, _ in core.load().values()), default=0))
     finally:
         core._PROFILE.id = keep
-    return health.alerts(info, health.read_scan(), cfg["health"], synced_at=min(lasts) if lasts else 0, sync_minutes=cfg["sync"]["minutes"], has_key=has_key,
+    cert_days = None
+    if cfg["web"]["https"] or cfg["web"]["https_port"]:
+        try:
+            import tls
+            cert_days = tls.details(serverconf.system_root())["days_left"]
+        except Exception:
+            cert_days = None
+    return health.alerts(info, health.read_scan(), cfg["health"], synced_at=min(lasts) if lasts else 0, sync_minutes=cfg["sync"]["minutes"], has_key=has_key, cert_days=cert_days,
                          dns_ok=health.dns_ok() if (has_key or cfg["autoupdate"]["enabled"] or cfg["mail"]["enabled"]) else None)
 
 
@@ -203,6 +210,8 @@ def changed_parts(old, new):
             parts.append(k)
     if old["terminal"]["enabled"] != new["terminal"]["enabled"]:
         parts.append("terminal")
+    if old["files"]["enabled"] != new["files"]["enabled"]:
+        parts.append("files")
     if old["tls"] != new["tls"]:
         parts.append("tls")
     if old["wifi"] != new["wifi"] and "network" not in parts:
@@ -259,7 +268,7 @@ def make_handler():
             w = self.cfg()["web"]
             if self.is_tls() or not (w["redirect_https"] and w["https_port"] and not w["https"]):
                 return False
-            if path == "/health" or path.startswith("/.well-known/acme-challenge/"):
+            if path == "/health" or path.startswith(("/.well-known/acme-challenge/", "/ssc-ca/")):         # a device must be able to fetch the CA over HTTP before it trusts HTTPS
                 return False
             m = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(:\d+)?", self.headers.get("Host", ""))
             if not m:
@@ -302,6 +311,8 @@ def make_handler():
                 import tls
                 f = tls.challenge_file(u.path.rsplit("/", 1)[1])
                 return self.send(200, f.read_bytes(), "text/plain") if f else self.j(404, {"error": "not found"})
+            if u.path.startswith("/ssc-ca/"):                                                           # the CA's PUBLIC certificate, for devices - only if switched on
+                return self.ca_file(u.path[len("/ssc-ca/"):], public=True)
             s = self.sess()
             denied = self.gate("GET", u.path, s)
             if denied is not None:
@@ -366,6 +377,10 @@ def make_handler():
                     return self.j(502, {"error": str(e), "current": VERSION, "flavor": "server"})
             if u.path == "/api/me":
                 return self.j(200, {"name": s["name"], "role": s["role"], "space": s.get("space", "")}) if s else self.j(401, {"error": "not signed in"})
+            if u.path == "/api/admin/files/download":
+                return self.files_download(u, s)
+            if u.path == "/api/admin/files/status":
+                return self.files_status(s)
             if u.path == "/api/admin/terminal":
                 return self.terminal_ws(s)
             if u.path.startswith("/vendor/"):
@@ -432,6 +447,8 @@ def make_handler():
             if u.path == "/api/sync" and is_scoped(s0):                         # only the student(s) this account may see, never everybody's
                 ssc.run_sync_bg(core.profile_id())
                 return self.j(200, {})
+            if u.path == "/api/admin/files/upload":
+                return self.files_upload(u, s0)
             if u.path.startswith("/api/space/") or u.path == "/api/password":
                 return self.space_post(u, s0)
             if u.path == "/api/prefs":
@@ -447,6 +464,8 @@ def make_handler():
                 extra = {"Set-Cookie": f"ssc_ui={saved['ui']}; Path=/; Max-Age=31536000; SameSite=Lax"} if saved.get("ui") in core.PREF_UIS else None
                 return self.j(200, {"saved": True, "prefs": saved}, extra)
             if u.path == "/api/logout":
+                import webfiles
+                webfiles.forget(self.sid())
                 m = re.search(r"ssc_sess=([A-Za-z0-9_-]+)", self.headers.get("Cookie", ""))
                 auth.logout(m.group(1) if m else None)
                 return self.j(200, {}, self.cookie("", self.cfg(), clear=True))
@@ -492,6 +511,21 @@ def make_handler():
                 return self.j(404, {"error": "not found"})
             return self.send(200, data, self.VENDOR_FILES[name] + "; charset=utf-8")
 
+        def ca_file(self, name, public, s=None):
+            """Download the local CA's public certificate (crt / cer / mobileconfig). Never the key. Public downloads only when the setting is on."""
+            import tls
+            if public:
+                if not self.cfg()["tls"]["ca_public"]:
+                    return self.j(404, {"error": "not found"})
+            elif not is_global(s):
+                return self.j(403, {"error": "admin only"})
+            fmt = {v[1]: k for k, v in tls.FORMATS.items()}.get(name)
+            try:
+                ctype, fname, data = tls.ca_download(fmt, serverconf.system_root(), self.cfg()["network"]["hostname"])
+            except ValueError:
+                return self.j(404, {"error": "there is no certificate authority yet"})
+            return self.send(200, data, ctype, {"Content-Disposition": f'attachment; filename="{fname}"'})
+
         def terminal_ws(self, s):
             import webterm
             if not is_global(s):
@@ -529,6 +563,131 @@ def make_handler():
             finally:
                 webterm.release()
                 self.close_connection = True
+
+        # ---- the file manager (see fm_helper.py, webfiles.py)
+        def sid(self):
+            m = re.search(r"(?:^|;\s*)ssc_sess=([A-Za-z0-9_-]+)", self.headers.get("Cookie", ""))
+            return m.group(1) if m else ""
+
+        def files_gate(self, s, need_open=True):
+            """-> the files settings, or None after answering. Same rules as the terminal: server administrators, switched on, plain HTTP only on purpose."""
+            if not is_global(s):
+                self.j(403, {"error": "admin only"})
+                return None
+            fl = self.cfg()["files"]
+            if not fl["enabled"]:
+                self.j(400, {"error": "The file manager is switched off. Turn it on in the Files tab or with:  sudo ssconfig files on", "code": "EOFF"})
+                return None
+            if not self.is_tls() and not fl["allow_http"]:
+                self.j(400, {"error": "This page is on plain HTTP and the file manager is not allowed over HTTP. Open it over https://, or allow HTTP in the Files tab.", "code": "EHTTP"})
+                return None
+            return fl
+
+        def files_status(self, s):
+            import webfiles
+            if not is_global(s):
+                return self.j(403, {"error": "admin only"})
+            fl = self.cfg()["files"]
+            return self.j(200, dict(webfiles.status(self.sid()), enabled=fl["enabled"], secure=self.is_tls(), allow_http=fl["allow_http"], idle_minutes=fl["idle_minutes"],
+                                    elevate_minutes=fl["elevate_minutes"], name=s["name"], helper=os.path.exists(webfiles.socket_path()),
+                                    max_upload=webfiles.LIMITS["upload"], max_text=webfiles.LIMITS["text"]))
+
+        def files_post(self, name, b, s):
+            import webfiles
+            import fm_helper
+            who, ip, sid = s["name"], self.ip(), self.sid()
+            if name == "enable":
+                on = bool(b.get("enabled"))
+                auth.verify_admin(who, str(b.get("password", "")), ip, what="files-setting")
+                cfg2 = json.loads(json.dumps(self.cfg()))
+                if b.get("allow_http") is not None:
+                    cfg2["files"]["allow_http"] = bool(b["allow_http"])
+                if on and not self.is_tls() and not cfg2["files"]["allow_http"]:
+                    raise ValueError("You are on plain HTTP: your password and your files would travel unencrypted. Tick the box to accept that, or open this page over HTTPS.")
+                cfg2["files"]["enabled"] = on
+                serverconf.save(cfg2)
+                request_apply(["files"])
+                if not on:
+                    webfiles.forget(sid)
+                auth.audit(auth.db(), who, "files-" + ("enabled" if on else "disabled"), "", ip)
+                return self.j(200, {"enabled": on})
+            if self.files_gate(s) is None:
+                return
+            try:
+                if name in ("open", "elevate"):
+                    pw = str(b.get("password", ""))
+                    auth.verify_admin(who, pw, ip, what="files-web")                       # rate limit by address and name before the helper is asked
+                    return self.j(200, (webfiles.open_session if name == "open" else webfiles.elevate)(sid, who, pw, ip))
+                if name == "drop":
+                    webfiles.drop_elevation(sid)
+                    return self.j(200, webfiles.status(sid))
+                if name == "close":
+                    webfiles.forget(sid)
+                    return self.j(200, {"open": False})
+                if name in fm_helper.OPS or name == "write":
+                    params = {k: b[k] for k in ("path", "src", "dst", "mode", "owner", "group", "recursive", "expect_mtime") if k in b}
+                    body = None
+                    if name == "write":
+                        if not isinstance(b.get("text"), str):
+                            raise ValueError("text is missing")
+                        data = b["text"].encode("utf-8")
+                        params["size"], body = len(data), [data]
+                    return self.j(200, webfiles.op(sid, who, name, params, bool(b.get("elevated")), ip, body))
+                return self.j(404, {"error": "not found"})
+            except webfiles.FilesError as e:
+                return self.j(e.status if e.status in (502, 503) else 400, {"error": str(e), "code": e.code})
+
+        def files_download(self, u, s):
+            import webfiles
+            if self.files_gate(s) is None:
+                return
+            q = parse_qs(u.query)
+            try:
+                tkt = webfiles.ticket_for(self.sid(), q.get("elevated", ["0"])[0] == "1", self.ip())
+                header, chunks = webfiles.download({"op": "download", "path": q.get("path", [""])[0], "ticket": tkt, "sid": self.sid(), "ip": self.ip()})
+            except webfiles.FilesError as e:
+                return self.j(e.status if e.status in (502, 503) else 400, {"error": str(e), "code": e.code})
+            fname = re.sub(r"[^A-Za-z0-9._ -]", "_", header["name"])[:100] or "download"
+            from urllib.parse import quote
+            self.send_response(200)
+            for k, v in (("Content-Type", "application/octet-stream"), ("Content-Length", str(header["size"])), ("Cache-Control", "no-store"),
+                         ("X-Content-Type-Options", "nosniff"), ("Content-Disposition", f"attachment; filename=\"{fname}\"; filename*=UTF-8''{quote(header['name'])}")):
+                self.send_header(k, v)
+            self.end_headers()
+            try:
+                for c in chunks:
+                    self.wfile.write(c)
+            except (OSError, webfiles.FilesError):
+                self.close_connection = True
+
+        def files_upload(self, u, s):
+            import webfiles
+            if self.files_gate(s) is None:
+                return
+            if self.headers.get("X-SSC-File") != "1":                         # a custom header: a web page of another site can't send it
+                return self.j(400, {"error": "not an upload from the file manager"})
+            q = parse_qs(u.query)
+            try:
+                n = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self.j(400, {"error": "Content-Length is missing"})
+            if not 0 <= n <= webfiles.LIMITS["upload"]:
+                return self.j(400, {"error": "That file is too large to upload here.", "code": "ETOOBIG"})
+
+            def body():
+                left = n
+                while left > 0:
+                    c = self.rfile.read(min(48 * 1024, left))
+                    if not c:
+                        raise webfiles.FilesError("The upload was cut short.", "EIO")
+                    left -= len(c)
+                    yield c
+            try:
+                res = webfiles.op(self.sid(), s["name"], "upload", {"dir": q.get("dir", [""])[0], "name": q.get("name", [""])[0], "size": n,
+                                                                   "overwrite": q.get("overwrite", ["0"])[0] == "1"}, q.get("elevated", ["0"])[0] == "1", self.ip(), body())
+                return self.j(200, res)
+            except webfiles.FilesError as e:
+                return self.j(e.status if e.status in (502, 503) else 400, {"error": str(e), "code": e.code})
 
         def terminal_status(self, who):
             import terminal_helper
@@ -758,10 +917,12 @@ def make_handler():
             if u.path == "/api/admin/health":
                 import health
                 return self.j(200, {"alerts": collect_alerts(cfg), "scan": health.read_scan(), "enabled": cfg["health"]["enabled"]})
+            if u.path == "/api/admin/tls/ca":
+                return self.ca_file({"crt": "ssc-server-ca.crt", "cer": "ssc-server-ca.cer", "mobileconfig": "ssc-server-ca.mobileconfig"}.get(parse_qs(u.query).get("format", [""])[0], ""), public=False, s=s)
             if u.path == "/api/admin/tls":
                 import tls
                 root = serverconf.system_root()
-                return self.j(200, dict(tls.describe(root), **tls.details(root), settings=cfg["tls"], mode=serverconf.https_mode(cfg), serving=TLS["on"],
+                return self.j(200, dict(tls.describe(root), **tls.details(root), ca=tls.ca_info(root), settings=cfg["tls"], mode=serverconf.https_mode(cfg), serving=TLS["on"],
                                         secure_request=self.is_tls(), redirect=cfg["web"]["redirect_https"], https_port=cfg["web"]["https_port"],
                                         certbot=bool(__import__("shutil").which("certbot"))))
             if u.path == "/api/admin/terminal/status":
@@ -771,7 +932,6 @@ def make_handler():
                 return self.j(200, {"password_set": mailer.has_password(), "mail": cfg["mail"]})
             if u.path == "/api/admin/logs":
                 import sysinfo
-                from urllib.parse import parse_qs
                 q = parse_qs(u.query)
                 try:
                     return self.j(200, {"unit": q.get("unit", ["web"])[0], "text": sysinfo.journal(q.get("unit", ["web"])[0], int(q.get("n", ["100"])[0]))})
@@ -799,7 +959,7 @@ def make_handler():
             try:
                 if u.path == "/api/admin/config":
                     old = self.cfg()
-                    b = {k: v for k, v in b.items() if k not in ("terminal", "tls")}              # the terminal is switched only with the password (its own call) or on the console
+                    b = {k: v for k, v in b.items() if k not in ("terminal", "tls", "files")}              # the terminal is switched only with the password (its own call) or on the console
                     new = serverconf.save(serverconf.merge(json.loads(json.dumps(old)), b))
                     parts = changed_parts(old, new)
                     sync_core_settings(new)
@@ -809,7 +969,14 @@ def make_handler():
                         request_apply(parts)
                     auth.audit(auth.db(), who, "settings-changed", ",".join(parts) or "no system change", self.ip())
                     return self.j(200, {"config": new, "apply": parts})
-                if u.path in ("/api/admin/tls/custom", "/api/admin/tls/letsencrypt", "/api/admin/tls/selfsigned"):
+                if u.path == "/api/admin/tls/capublic":
+                    auth.verify_admin(who, str(b.get("password", "")), self.ip(), what="tls-setting")
+                    cfg2 = json.loads(json.dumps(self.cfg()))
+                    cfg2["tls"]["ca_public"] = bool(b.get("enabled"))
+                    serverconf.save(cfg2)
+                    auth.audit(auth.db(), who, "tls-ca-public-" + ("on" if cfg2["tls"]["ca_public"] else "off"), "", self.ip())
+                    return self.j(200, {"ca_public": cfg2["tls"]["ca_public"]})
+                if u.path in ("/api/admin/tls/custom", "/api/admin/tls/letsencrypt", "/api/admin/tls/selfsigned", "/api/admin/tls/localca"):
                     import tempfile
                     import tls
                     auth.verify_admin(who, str(b.get("password", "")), self.ip(), what="tls-setting")            # certificates are as sensitive as the password itself
@@ -830,12 +997,22 @@ def make_handler():
                         cfg2["tls"].update(source="custom")
                     elif u.path.endswith("letsencrypt"):
                         cfg2["tls"].update(source="letsencrypt", domain=str(b.get("domain", "")), email=str(b.get("email", "")), staging=bool(b.get("staging")))
+                    elif u.path.endswith("localca"):
+                        cfg2["tls"].update(source="local-ca")
+                        flag = serverconf.state_dir() / "apply" / "tls-newca"
+                        flag.parent.mkdir(parents=True, exist_ok=True)
+                        if b.get("new_ca"):
+                            flag.write_text("1")                                                             # the root helper makes a NEW certificate authority
+                        else:
+                            flag.unlink(missing_ok=True)
                     else:
                         cfg2["tls"].update(source="self-signed")
                     serverconf.save(cfg2)
                     request_apply(["tls"])
                     auth.audit(auth.db(), who, "tls-" + u.path.rsplit("/", 1)[1], cfg2["tls"]["domain"] if u.path.endswith("letsencrypt") else "", self.ip())
                     return self.j(200, {"requested": True, "source": cfg2["tls"]["source"]})
+                if u.path.startswith("/api/admin/files/"):
+                    return self.files_post(u.path.rsplit("/", 1)[1], b, s)
                 if u.path == "/api/admin/terminal/enable":
                     on = bool(b.get("enabled"))
                     auth.verify_admin(who, str(b.get("password", "")), self.ip(), what="terminal-setting")       # a stolen session alone must not switch it on
@@ -936,7 +1113,7 @@ def make_handler():
                     data = b.get("settings")
                     if not isinstance(data, dict):
                         raise ValueError("that is not a settings backup")
-                    data = dict(data, terminal=old["terminal"], tls=old["tls"])                      # a backup never switches the terminal on (or off) by itself
+                    data = dict(data, terminal=old["terminal"], tls=old["tls"], files=old["files"])                      # a backup never switches the terminal on (or off) by itself
                     new = serverconf.save(serverconf.merge(json.loads(json.dumps(serverconf.DEFAULTS)), data))
                     parts = changed_parts(old, new)
                     sync_core_settings(new)

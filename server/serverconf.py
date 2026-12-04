@@ -23,7 +23,7 @@ LID_ACTIONS = ("ignore", "suspend", "poweroff")
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 SCHEDULE_MODES = ("quiet", "suspend", "poweroff")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
-TLS_SOURCES = ("self-signed", "custom", "letsencrypt")
+TLS_SOURCES = ("self-signed", "local-ca", "custom", "letsencrypt")
 DOMAIN_RE = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 MAIL_SECURITY = ("starttls", "ssl", "none")
 MAIL_KINDS = ("timetable", "homework", "exam", "grade")
@@ -34,7 +34,7 @@ SLEEP_TARGETS = ("sleep.target", "suspend.target", "hibernate.target", "hybrid-s
 
 DEFAULTS = {
     "web": {"port": 8080, "bind": "0.0.0.0", "https": False, "https_port": 0, "redirect_https": False, "session_hours": 12, "guest_passwordless": False},
-    "tls": {"source": "self-signed", "domain": "", "email": "", "staging": False},
+    "tls": {"source": "self-signed", "domain": "", "email": "", "staging": False, "ca_public": False},
     "links": {"enabled": True, "long": False, "port": 8766, "expire_days": 0},
     "network": {"mode": "dhcp", "interface": "auto", "address": "", "gateway": "", "dns": [], "hostname": "ssc-server"},
     "console": {"autologin_user": ""},
@@ -46,6 +46,7 @@ DEFAULTS = {
     "autoupdate": {"enabled": False, "time": "04:00"},
     "update": {"channel": "commits"},
     "terminal": {"enabled": False, "idle_minutes": 15, "allow_http": False},
+    "files": {"enabled": False, "allow_http": False, "idle_minutes": 15, "elevate_minutes": 5},
     "schedule": {"enabled": False, "off": "22:00", "on": "06:00", "days": list(DAYS), "mode": "quiet", "spin_down_disks": True, "screen_off": True, "stop_ssh": False},
     "wifi": {"enabled": False, "ssid": "", "open": False, "hidden": False, "country": ""},
     "ssh": {"enabled": True, "port": 22, "permit_root": False, "password_auth": True, "allow_users": []},
@@ -130,7 +131,7 @@ def validate(cfg):
     tl = c["tls"]
     if tl["source"] not in TLS_SOURCES:
         raise ValueError("certificate source must be one of: " + ", ".join(TLS_SOURCES))
-    tl["staging"] = _bool(tl["staging"])
+    tl["staging"], tl["ca_public"] = _bool(tl["staging"]), _bool(tl["ca_public"])
     tl["domain"], tl["email"] = str(tl["domain"]).strip().lower(), str(tl["email"]).strip()
     if tl["source"] == "letsencrypt":
         if not DOMAIN_RE.match(tl["domain"]):
@@ -313,6 +314,15 @@ def validate(cfg):
         raise ValueError("terminal idle time: a number of minutes")
     if not 1 <= tm["idle_minutes"] <= 240:
         raise ValueError("terminal idle time: 1-240 minutes")
+    fl = c["files"]
+    fl["enabled"], fl["allow_http"] = _bool(fl["enabled"]), _bool(fl["allow_http"])
+    for k, lo, hi in (("idle_minutes", 1, 240), ("elevate_minutes", 1, 30)):
+        try:
+            fl[k] = int(fl[k])
+        except (TypeError, ValueError):
+            raise ValueError(f"file manager {k}: a number of minutes")
+        if not lo <= fl[k] <= hi:
+            raise ValueError(f"file manager {k}: {lo}-{hi} minutes")
     au = c["autoupdate"]
     au["enabled"] = _bool(au["enabled"])
     au["time"] = str(au["time"]).strip()

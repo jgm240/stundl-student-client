@@ -84,7 +84,7 @@ def dns_ok(host="github.com", resolve=socket.getaddrinfo, now=time.time, cache=3
     return res["ok"]
 
 
-def alerts(info, scan_data, h, synced_at=0, sync_minutes=30, has_key=False, now=None, dns_ok=None):
+def alerts(info, scan_data, h, synced_at=0, sync_minutes=30, has_key=False, now=None, dns_ok=None, cert_days=None):
     """-> [{'id','level','text'}] (level 'warn' or 'crit'). `h` = the health section of the settings."""
     now = now or time.time()
     out = []
@@ -115,6 +115,10 @@ def alerts(info, scan_data, h, synced_at=0, sync_minutes=30, has_key=False, now=
     for dk in (scan_data or {}).get("disks") or []:
         if dk["ok"] is False:
             out.append({"id": "smart:" + dk["dev"], "level": "crit", "text": f"The disk {dk['dev']} {dk['model']} reports that it is failing (SMART). Back up and replace it."})
+    if cert_days is not None and cert_days <= 30:
+        out.append({"id": "cert", "level": "crit" if cert_days <= 7 else "warn",
+                    "text": f"The HTTPS certificate {'has expired' if cert_days < 0 else f'expires in {cert_days} day(s)'}. Renew it under Web & links → Certificate "
+                            "(a Let's Encrypt or own-CA certificate is renewed automatically every night while the server is running)."})
     if dns_ok is False:
         out.append({"id": "dns", "level": "crit", "text": "This server can't look up names (DNS), so it cannot reach WebUntis, GitHub or the mail server - "
                                                           "no timetable, homework or updates will arrive. Check Network → DNS servers (with a fixed IP address) or the router."})

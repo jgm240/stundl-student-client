@@ -79,7 +79,7 @@ class SettingsTests(unittest.TestCase):
     def test_defaults(self):
         c = serverconf.validate({})
         self.assertEqual((c["web"]["https"], c["web"]["https_port"], c["web"]["redirect_https"]), (False, 0, False))
-        self.assertEqual(c["tls"], {"source": "self-signed", "domain": "", "email": "", "staging": False})
+        self.assertEqual(c["tls"], {"source": "self-signed", "domain": "", "email": "", "staging": False, "ca_public": False})
         self.assertEqual(serverconf.https_mode(c), "off")
 
     def test_the_three_modes(self):

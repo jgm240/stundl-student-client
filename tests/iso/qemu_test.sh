@@ -145,4 +145,6 @@ print("tls:", {k: t[k] for k in ("mode", "source", "redirect", "https_port", "ce
 sys.exit(0 if t["mode"] == "both" and t["redirect"] and t["secure_request"] and t["certbot"] else 1)
 PY
 echo "HTTP + HTTPS + REDIRECT OK, certbot present"
+# the certificate generator and the file manager, for real: our own CA, a connection verified against it, and the file manager's root helper
+python3 "$(cd "$(dirname "$0")" && pwd)/features_check.py" "$PW" "$W" || { echo "THE CERTIFICATE GENERATOR / FILE MANAGER CHECKS FAILED"; exit 1; }
 echo "ALL INSTALL CHECKS OK ($ARCH)"
