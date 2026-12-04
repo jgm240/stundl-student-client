@@ -23,6 +23,8 @@ LID_ACTIONS = ("ignore", "suspend", "poweroff")
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 SCHEDULE_MODES = ("quiet", "suspend", "poweroff")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+TLS_SOURCES = ("self-signed", "custom", "letsencrypt")
+DOMAIN_RE = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 MAIL_SECURITY = ("starttls", "ssl", "none")
 MAIL_KINDS = ("timetable", "homework", "exam", "grade")
 MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
@@ -31,7 +33,8 @@ HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 SLEEP_TARGETS = ("sleep.target", "suspend.target", "hibernate.target", "hybrid-sleep.target")
 
 DEFAULTS = {
-    "web": {"port": 8080, "bind": "0.0.0.0", "https": False, "session_hours": 12, "guest_passwordless": False},
+    "web": {"port": 8080, "bind": "0.0.0.0", "https": False, "https_port": 0, "redirect_https": False, "session_hours": 12, "guest_passwordless": False},
+    "tls": {"source": "self-signed", "domain": "", "email": "", "staging": False},
     "links": {"enabled": True, "long": False, "port": 8766, "expire_days": 0},
     "network": {"mode": "dhcp", "interface": "auto", "address": "", "gateway": "", "dns": [], "hostname": "ssc-server"},
     "console": {"autologin_user": ""},
@@ -42,6 +45,7 @@ DEFAULTS = {
     "health": {"enabled": True, "disk_warn": 85, "disk_crit": 95, "temp_warn": 80, "battery_warn": 15},
     "autoupdate": {"enabled": False, "time": "04:00"},
     "update": {"channel": "commits"},
+    "terminal": {"enabled": False, "idle_minutes": 15, "allow_http": False},
     "schedule": {"enabled": False, "off": "22:00", "on": "06:00", "days": list(DAYS), "mode": "quiet", "spin_down_disks": True, "screen_off": True, "stop_ssh": False},
     "wifi": {"enabled": False, "ssid": "", "open": False, "hidden": False, "country": ""},
     "ssh": {"enabled": True, "port": 22, "permit_root": False, "password_auth": True, "allow_users": []},
@@ -106,12 +110,35 @@ def validate(cfg):
     if not 1 <= w["session_hours"] <= 168:
         raise ValueError("session hours must be 1-168")
 
+    try:
+        w["https_port"] = int(w["https_port"])
+    except (TypeError, ValueError):
+        raise ValueError("HTTPS port: a number (0 = no extra HTTPS port)")
+    if w["https_port"] and not 1 <= w["https_port"] <= 65535:
+        raise ValueError("HTTPS port must be 1-65535")
     l = c["links"]
     l["enabled"], l["long"] = _bool(l["enabled"]), _bool(l["long"])
     l["port"] = _port(l["port"], "links")
     if l["enabled"] and l["port"] == w["port"]:
         raise ValueError("the link port must differ from the web port")
 
+    if w["https_port"] and (w["https_port"] == w["port"] or (l["enabled"] and w["https_port"] == l["port"])):
+        raise ValueError("the HTTPS port must differ from the web and link ports")
+    w["redirect_https"] = _bool(w["redirect_https"])
+    if w["redirect_https"] and (w["https"] or not w["https_port"]):
+        raise ValueError("'redirect HTTP to HTTPS' needs both: HTTP on the web port and HTTPS on its own port (set an HTTPS port, and not 'HTTPS only')")
+    tl = c["tls"]
+    if tl["source"] not in TLS_SOURCES:
+        raise ValueError("certificate source must be one of: " + ", ".join(TLS_SOURCES))
+    tl["staging"] = _bool(tl["staging"])
+    tl["domain"], tl["email"] = str(tl["domain"]).strip().lower(), str(tl["email"]).strip()
+    if tl["source"] == "letsencrypt":
+        if not DOMAIN_RE.match(tl["domain"]):
+            raise ValueError("Let's Encrypt: the domain name of this server, like school.example.org (not an IP address)")
+        if not ADDR_RE.match(tl["email"]):
+            raise ValueError("Let's Encrypt: an e-mail address for expiry notices")
+    elif tl["domain"] and not DOMAIN_RE.match(tl["domain"]):
+        raise ValueError("domain name looks invalid")
     n = c["network"]
     if n["mode"] not in ("dhcp", "static"):
         raise ValueError("network mode must be dhcp or static")
@@ -186,8 +213,8 @@ def validate(cfg):
     s = c["ssh"]
     s["enabled"], s["permit_root"], s["password_auth"] = _bool(s["enabled"]), _bool(s["permit_root"]), _bool(s["password_auth"])
     s["port"] = _port(s["port"], "ssh")
-    if s["enabled"] and s["port"] in (w["port"], l["port"] if l["enabled"] else -1):
-        raise ValueError("the SSH port must differ from the web and link ports")
+    if s["enabled"] and s["port"] in (w["port"], l["port"] if l["enabled"] else -1, w["https_port"] or -1):
+        raise ValueError("the SSH port must differ from the web, HTTPS and link ports")
     users = s["allow_users"] if isinstance(s["allow_users"], list) else [x for x in re.split(r"[,\s]+", str(s["allow_users"])) if x]
     for u in users:
         if not USER_RE.match(u):
@@ -278,6 +305,14 @@ def validate(cfg):
 
     if c["update"]["channel"] not in ("commits", "releases"):
         raise ValueError("updates: follow 'commits' (every new commit) or 'releases'")
+    tm = c["terminal"]
+    tm["enabled"], tm["allow_http"] = _bool(tm["enabled"]), _bool(tm["allow_http"])
+    try:
+        tm["idle_minutes"] = int(tm["idle_minutes"])
+    except (TypeError, ValueError):
+        raise ValueError("terminal idle time: a number of minutes")
+    if not 1 <= tm["idle_minutes"] <= 240:
+        raise ValueError("terminal idle time: 1-240 minutes")
     au = c["autoupdate"]
     au["enabled"] = _bool(au["enabled"])
     au["time"] = str(au["time"]).strip()
@@ -501,7 +536,7 @@ def render_sshd(ssh):
 def render_nftables(cfg):
     if not cfg["firewall"]["enabled"]:
         return "# firewall disabled in ssconfig\nflush ruleset\n"
-    ports = [cfg["web"]["port"]] + ([cfg["links"]["port"]] if cfg["links"]["enabled"] else [])
+    ports = [cfg["web"]["port"]] + ([cfg["web"]["https_port"]] if cfg["web"]["https_port"] else []) + ([cfg["links"]["port"]] if cfg["links"]["enabled"] else [])
     rules = ["flush ruleset", "table inet ssc {", "  chain input {", "    type filter hook input priority 0; policy drop;",
              "    ct state established,related accept", "    iif lo accept", "    ip protocol icmp accept", "    ip6 nexthdr icmpv6 accept",
              f"    tcp dport {{ {', '.join(str(p) for p in ports)} }} accept"]
@@ -524,11 +559,19 @@ def parse_ip_json(text):
     return out
 
 
+def https_mode(cfg):
+    """'only' (HTTPS on the web port), 'both' (HTTP on the web port and HTTPS on its own port) or 'off'."""
+    w = cfg["web"]
+    return "only" if w["https"] else ("both" if w["https_port"] else "off")
+
+
 def server_urls(cfg, addrs):
-    scheme = "https" if cfg["web"]["https"] else "http"
-    port = cfg["web"]["port"]
-    default = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
-    return [f"{scheme}://{a.split('/')[0]}{'' if default else ':' + str(port)}/" for _, a in addrs]
+    w, out = cfg["web"], []
+    pairs = [("https" if w["https"] else "http", w["port"])] + ([("https", w["https_port"])] if not w["https"] and w["https_port"] else [])
+    for scheme, port in pairs:
+        default = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+        out += [f"{scheme}://{a.split('/')[0]}{'' if default else ':' + str(port)}/" for _, a in addrs]
+    return out
 
 
 def link_urls(cfg, addrs, token):

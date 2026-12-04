@@ -189,6 +189,52 @@ def apply_part(part, cfg, root=None, run=_run):
         # a few seconds later, so that this request can still be answered and its result written before the machine goes down
         run(["systemd-run", "--no-block", "--on-active=5", "systemctl", part])
         return [("restarting" if part == "reboot" else "powering off") + " in a few seconds"]
+    if part == "tls":
+        import tls
+        tl, notes = cfg["tls"], []
+        try:
+            if tl["source"] == "custom":
+                notes.append(tls.install_staged(root, run))
+            elif tl["source"] == "letsencrypt":
+                note, _changed = tls.letsencrypt(tl["domain"], tl["email"], tl["staging"], root, run)
+                notes.append(note)
+            else:
+                ips = [a.split("/")[0] for _, a in serverconf.parse_ip_json(run(["ip", "-j", "-4", "addr"]).stdout)]
+                notes.append(tls.generate(cfg["network"]["hostname"], ips, run, root, force=True))
+        except ValueError as e:
+            raise RuntimeError("certificate: " + str(e))
+        sysd = root / "etc/systemd/system"
+        if tl["source"] == "letsencrypt":
+            for name, text in tls.RENEW_UNITS.items():
+                _write(root, f"etc/systemd/system/{name}", text)
+            run(["systemctl", "daemon-reload"])
+            run(["systemctl", "enable", "--now", "ssc-cert-renew.timer"])
+            notes.append("the certificate is checked for renewal every night")
+        else:
+            run(["systemctl", "disable", "--now", "ssc-cert-renew.timer"])
+            for name in tls.RENEW_UNITS:
+                (sysd / name).unlink(missing_ok=True)
+            run(["systemctl", "daemon-reload"])
+        if cfg["web"]["https"] or cfg["web"]["https_port"]:
+            run(["systemctl", "restart", "ssc-server"])
+            notes.append("web service restarted with the new certificate")
+        return notes
+    if part == "terminal":
+        import terminal_helper
+        if cfg["terminal"]["enabled"]:
+            for name, text in terminal_helper.UNITS.items():
+                _write(root, f"etc/systemd/system/{name}", text)
+            run(["systemctl", "daemon-reload"])
+            r = run(["systemctl", "enable", "--now", "ssc-terminal.socket"])
+            if r.returncode != 0:
+                raise RuntimeError("terminal: could not open the helper socket: " + (r.stderr or r.stdout).strip()[:150])
+            return ["terminal on: helper socket /run/ssc-terminal.sock open"]
+        run(["systemctl", "disable", "--now", "ssc-terminal.socket"])
+        run(["systemctl", "stop", "ssc-terminal@*.service"])                                  # open sessions end with it
+        for name in terminal_helper.UNITS:
+            (root / "etc/systemd/system" / name).unlink(missing_ok=True)
+        run(["systemctl", "daemon-reload"])
+        return ["terminal off: helper socket closed, open sessions ended"]
     if part == "update":
         import updater
         opt = str(serverconf.system_root() / "opt/ssc")
@@ -248,10 +294,13 @@ def apply_part(part, cfg, root=None, run=_run):
         return [note]
     if part in ("web", "links"):
         notes = []
-        if part == "web" and cfg["web"]["https"]:
+        if part == "web" and (cfg["web"]["https"] or cfg["web"]["https_port"]):
             import tls
-            ips = [a.split("/")[0] for _, a in serverconf.parse_ip_json(run(["ip", "-j", "-4", "addr"]).stdout)]
-            notes.append(tls.generate(cfg["network"]["hostname"], ips, run, root))
+            if cfg["tls"]["source"] == "self-signed":
+                ips = [a.split("/")[0] for _, a in serverconf.parse_ip_json(run(["ip", "-j", "-4", "addr"]).stdout)]
+                notes.append(tls.generate(cfg["network"]["hostname"], ips, run, root))
+            elif not tls.exists(root):
+                raise RuntimeError("web: HTTPS is on but there is no certificate yet - install one under Web & links → Certificate")
         run(["systemctl", "restart", "ssc-server"])
         return notes + ["web service restarted"]
     raise RuntimeError("unknown part " + part)
@@ -293,7 +342,7 @@ def wake_epoch(spec, now=None):
 
 
 POWER_WAKE_RE = re.compile(r"^poweroff-wake:(\d{2}:\d{2}|\+\d{1,5})$")
-ORDER = ("network", "firewall", "ssh", "console", "power", "schedule", "web", "links", "update")
+ORDER = ("network", "firewall", "ssh", "console", "power", "schedule", "tls", "web", "links", "terminal", "update")
 
 
 def apply(parts, cfg=None, root=None, run=_run):

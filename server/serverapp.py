@@ -20,7 +20,7 @@ import ssc
 from ssc_version import VERSION
 HERE = Path(__file__).resolve().parent
 START = time.time()
-TLS = {"on": False}                  # is this process really serving HTTPS (it falls back to HTTP if there is no certificate)
+TLS = {"on": False}                  # is this process serving HTTPS on any port (it falls back to HTTP if there is no usable certificate)
 
 
 def _page(name, prefs_api=True, classic=False):
@@ -201,11 +201,15 @@ def changed_parts(old, new):
     for k in ("network", "ssh", "firewall", "web", "links", "console", "power", "schedule"):
         if old[k] != new[k]:
             parts.append(k)
+    if old["terminal"]["enabled"] != new["terminal"]["enabled"]:
+        parts.append("terminal")
+    if old["tls"] != new["tls"]:
+        parts.append("tls")
     if old["wifi"] != new["wifi"] and "network" not in parts:
         parts.append("network")
     if old["power"]["wol"] != new["power"]["wol"] and "network" not in parts:
         parts.append("network")
-    if old["web"]["port"] != new["web"]["port"] or old["links"] != new["links"]:
+    if old["web"]["port"] != new["web"]["port"] or old["web"]["https_port"] != new["web"]["https_port"] or old["links"] != new["links"]:
         parts.append("firewall")
     return parts
 
@@ -245,6 +249,26 @@ def make_handler():
         def ip(self):
             return self.client_address[0]
 
+        def is_tls(self):
+            """Did THIS request arrive over HTTPS? (HTTP and HTTPS can be served at the same time, on two ports.)"""
+            return isinstance(self.connection, ssl.SSLSocket)
+
+        def maybe_redirect(self, path):
+            """'Redirect HTTP to HTTPS': a plain-HTTP request gets sent to the HTTPS port. Not for /health (checks after an update use HTTP) and
+            not for Let's Encrypt's challenge (it must be answered over HTTP). 307: temporary, so a browser does not remember it forever."""
+            w = self.cfg()["web"]
+            if self.is_tls() or not (w["redirect_https"] and w["https_port"] and not w["https"]):
+                return False
+            if path == "/health" or path.startswith("/.well-known/acme-challenge/"):
+                return False
+            m = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(:\d+)?", self.headers.get("Host", ""))
+            if not m:
+                self.j(400, {"error": "bad Host header"})
+                return True
+            port = "" if w["https_port"] == 443 else f":{w['https_port']}"
+            self.send(307, "", "text/plain", {"Location": f"https://{m.group(1)}{port}{self.path}"})
+            return True
+
         def enter(self, s):
             """Point this request at the child/profile the account has chosen (and may see)."""
             allowed = allowed_profiles(s)
@@ -258,7 +282,7 @@ def make_handler():
 
         def cookie(self, sid, cfg, clear=False):
             age = 0 if clear else cfg["web"]["session_hours"] * 3600
-            return {"Set-Cookie": f"ssc_sess={'' if clear else sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}" + ("; Secure" if TLS["on"] else "")}
+            return {"Set-Cookie": f"ssc_sess={'' if clear else sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}" + ("; Secure" if self.is_tls() else "")}
 
         def j(self, code, obj, extra=None):
             return self.send(code, json.dumps(obj), "application/json", extra)
@@ -272,6 +296,12 @@ def make_handler():
         # ---- GET
         def do_GET(self):
             u = urlparse(self.path)
+            if self.maybe_redirect(u.path):
+                return
+            if u.path.startswith("/.well-known/acme-challenge/"):
+                import tls
+                f = tls.challenge_file(u.path.rsplit("/", 1)[1])
+                return self.send(200, f.read_bytes(), "text/plain") if f else self.j(404, {"error": "not found"})
             s = self.sess()
             denied = self.gate("GET", u.path, s)
             if denied is not None:
@@ -336,6 +366,10 @@ def make_handler():
                     return self.j(502, {"error": str(e), "current": VERSION, "flavor": "server"})
             if u.path == "/api/me":
                 return self.j(200, {"name": s["name"], "role": s["role"], "space": s.get("space", "")}) if s else self.j(401, {"error": "not signed in"})
+            if u.path == "/api/admin/terminal":
+                return self.terminal_ws(s)
+            if u.path.startswith("/vendor/"):
+                return self.vendor_file(u.path[len("/vendor/"):], s)
             if u.path.startswith("/api/admin/"):
                 return self.admin_get(u, s)
             return super().do_GET()
@@ -371,6 +405,8 @@ def make_handler():
         # ---- POST
         def do_POST(self):
             u = urlparse(self.path)
+            if self.maybe_redirect(u.path):
+                return
             s0 = self.sess()
             denied = self.gate("POST", u.path, s0)
             if denied is not None:
@@ -441,6 +477,69 @@ def make_handler():
             except auth.AuthError as e:
                 return self.j(429 if "Too many" in str(e) else 401, {"error": str(e)})
             return self.j(200, {"role": role, "space": auth.session(sid).get("space", "")}, self.cookie(sid, cfg))
+
+        # ---- the terminal (a shell for a server administrator; see webterm.py and terminal_helper.py)
+        VENDOR_FILES = {"xterm.js": "application/javascript", "xterm.css": "text/css", "addon-fit.js": "application/javascript"}
+
+        def vendor_file(self, name, s):
+            if not is_global(s):
+                return self.j(403, {"error": "admin only"})
+            if name not in self.VENDOR_FILES:
+                return self.j(404, {"error": "not found"})
+            try:
+                return self.send(200, (HERE / "vendor" / name).read_bytes(), self.VENDOR_FILES[name] + "; charset=utf-8")
+            except OSError:
+                return self.j(404, {"error": "not found"})
+
+        def terminal_ws(self, s):
+            import webterm
+            if not is_global(s):
+                return self.j(403, {"error": "admin only"})
+            tm = self.cfg()["terminal"]
+            who, ip = s["name"], self.ip()
+            if self.headers.get("Upgrade", "").lower() != "websocket":
+                return self.j(400, {"error": "this address is for the terminal page (WebSocket)"})
+            why = None
+            if not tm["enabled"]:
+                why = "The terminal is switched off. Turn it on with:  sudo ssconfig terminal on"
+            elif not self.is_tls() and not tm["allow_http"]:
+                why = ("This page was opened over plain HTTP, and the terminal is not allowed over HTTP. Open it over HTTPS (Web & links → HTTPS), "
+                       "or allow HTTP in the Terminal tab.")
+            elif not webterm.origin_ok(self.headers.get("Origin", ""), self.headers.get("Host", "")):
+                why = "This page was not opened from this server."
+            elif self.headers.get("Sec-WebSocket-Version", "") != "13" or not self.headers.get("Sec-WebSocket-Key"):
+                why = "Not a WebSocket request."
+            if why:
+                auth.audit(auth.db(), who, "terminal-denied", why[:120], ip)
+                return self.j(403, {"error": why})
+            if not webterm.acquire():
+                return self.j(429, {"error": "Too many terminals are open."})
+            try:
+                self.wfile.write(webterm.handshake_response(self.headers["Sec-WebSocket-Key"]))
+                self.wfile.flush()
+                try:
+                    self.connection.setsockopt(__import__("socket").SOL_SOCKET, __import__("socket").SO_KEEPALIVE, 1)
+                    self.connection.settimeout(None)
+                except OSError:
+                    pass
+                webterm.run(self.rfile, self.wfile, who, ip, on_auth=lambda pw: auth.verify_admin(who, pw, ip, what="terminal"))
+            except Exception:
+                pass
+            finally:
+                webterm.release()
+                self.close_connection = True
+
+        def terminal_status(self, who):
+            import terminal_helper
+            import webterm
+            tm = self.cfg()["terminal"]
+            try:
+                terminal_helper.unix_account(who)
+                unix = {"ok": True, "reason": ""}
+            except terminal_helper.Refused as e:
+                unix = {"ok": False, "reason": str(e)}
+            return {"enabled": tm["enabled"], "https": TLS["on"], "secure": self.is_tls(), "allow_http": tm["allow_http"], "idle_minutes": tm["idle_minutes"], "name": who,
+                    "unix": unix, "helper": os.path.exists(webterm.socket_path()), "active": webterm.active()}
 
         # ---- a space: its administrators and students (everything here is scoped by allowed_profiles / the account's own space)
         def space_scope(self, s, admin_only=False):
@@ -658,6 +757,14 @@ def make_handler():
             if u.path == "/api/admin/health":
                 import health
                 return self.j(200, {"alerts": collect_alerts(cfg), "scan": health.read_scan(), "enabled": cfg["health"]["enabled"]})
+            if u.path == "/api/admin/tls":
+                import tls
+                root = serverconf.system_root()
+                return self.j(200, dict(tls.describe(root), **tls.details(root), settings=cfg["tls"], mode=serverconf.https_mode(cfg), serving=TLS["on"],
+                                        secure_request=self.is_tls(), redirect=cfg["web"]["redirect_https"], https_port=cfg["web"]["https_port"],
+                                        certbot=bool(__import__("shutil").which("certbot"))))
+            if u.path == "/api/admin/terminal/status":
+                return self.j(200, self.terminal_status(s["name"]))
             if u.path == "/api/admin/mail":
                 import mailer
                 return self.j(200, {"password_set": mailer.has_password(), "mail": cfg["mail"]})
@@ -691,6 +798,7 @@ def make_handler():
             try:
                 if u.path == "/api/admin/config":
                     old = self.cfg()
+                    b = {k: v for k, v in b.items() if k not in ("terminal", "tls")}              # the terminal is switched only with the password (its own call) or on the console
                     new = serverconf.save(serverconf.merge(json.loads(json.dumps(old)), b))
                     parts = changed_parts(old, new)
                     sync_core_settings(new)
@@ -700,6 +808,46 @@ def make_handler():
                         request_apply(parts)
                     auth.audit(auth.db(), who, "settings-changed", ",".join(parts) or "no system change", self.ip())
                     return self.j(200, {"config": new, "apply": parts})
+                if u.path in ("/api/admin/tls/custom", "/api/admin/tls/letsencrypt", "/api/admin/tls/selfsigned"):
+                    import tempfile
+                    import tls
+                    auth.verify_admin(who, str(b.get("password", "")), self.ip(), what="tls-setting")            # certificates are as sensitive as the password itself
+                    cfg2 = json.loads(json.dumps(self.cfg()))
+                    if u.path.endswith("custom"):
+                        cert_pem, key_pem = tls.clean_pem(b.get("cert"), b.get("key"))
+                        fd, tmp_c = tempfile.mkstemp(prefix=".chk-", dir=str(serverconf.state_dir()))
+                        fd2, tmp_k = tempfile.mkstemp(prefix=".chk-", dir=str(serverconf.state_dir()))
+                        try:
+                            with os.fdopen(fd, "w") as f1, os.fdopen(fd2, "w") as f2:
+                                f1.write(cert_pem)
+                                f2.write(key_pem)
+                            tls.check_pair(tmp_c, tmp_k)                                                           # an answer now, not after the root helper ran
+                        finally:
+                            tls._wipe(tmp_c)
+                            tls._wipe(tmp_k)
+                        tls.stage(cert_pem, key_pem)
+                        cfg2["tls"].update(source="custom")
+                    elif u.path.endswith("letsencrypt"):
+                        cfg2["tls"].update(source="letsencrypt", domain=str(b.get("domain", "")), email=str(b.get("email", "")), staging=bool(b.get("staging")))
+                    else:
+                        cfg2["tls"].update(source="self-signed")
+                    serverconf.save(cfg2)
+                    request_apply(["tls"])
+                    auth.audit(auth.db(), who, "tls-" + u.path.rsplit("/", 1)[1], cfg2["tls"]["domain"] if u.path.endswith("letsencrypt") else "", self.ip())
+                    return self.j(200, {"requested": True, "source": cfg2["tls"]["source"]})
+                if u.path == "/api/admin/terminal/enable":
+                    on = bool(b.get("enabled"))
+                    auth.verify_admin(who, str(b.get("password", "")), self.ip(), what="terminal-setting")       # a stolen session alone must not switch it on
+                    cfg2 = json.loads(json.dumps(self.cfg()))
+                    if b.get("allow_http") is not None:
+                        cfg2["terminal"]["allow_http"] = bool(b["allow_http"])
+                    if on and not self.is_tls() and not cfg2["terminal"]["allow_http"]:
+                        raise ValueError("You are on plain HTTP: the shell and your password would travel unencrypted. Tick the box to accept that, or open this page over HTTPS.")
+                    cfg2["terminal"]["enabled"] = on
+                    serverconf.save(cfg2)
+                    request_apply(["terminal"])                                                                   # opens / closes the helper's socket
+                    auth.audit(auth.db(), who, "terminal-" + ("enabled" if on else "disabled"), "", self.ip())
+                    return self.j(200, self.terminal_status(who))
                 if u.path == "/api/admin/waketest":
                     import schedule
                     import wake
@@ -787,6 +935,7 @@ def make_handler():
                     data = b.get("settings")
                     if not isinstance(data, dict):
                         raise ValueError("that is not a settings backup")
+                    data = dict(data, terminal=old["terminal"], tls=old["tls"])                      # a backup never switches the terminal on (or off) by itself
                     new = serverconf.save(serverconf.merge(json.loads(json.dumps(serverconf.DEFAULTS)), data))
                     parts = changed_parts(old, new)
                     sync_core_settings(new)
@@ -958,21 +1107,45 @@ def _sync_loop(stop):
         tick(state)
 
 
+def _tls_context():
+    tls_dir = serverconf.system_root() / "etc/ssc/tls"
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(tls_dir / "cert.pem", tls_dir / "key.pem")
+    return ctx
+
+
 def build(cfg=None):
+    """The web port: plain HTTP, or HTTPS-only if the settings say so."""
     cfg = cfg or serverconf.load()
     srv = ThreadingHTTPServer((cfg["web"]["bind"], cfg["web"]["port"]), make_handler())
     TLS["on"] = False
     if cfg["web"]["https"]:
-        tls = serverconf.system_root() / "etc/ssc/tls"
         try:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(tls / "cert.pem", tls / "key.pem")
-            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+            srv.socket = _tls_context().wrap_socket(srv.socket, server_side=True)
             TLS["on"] = True
         except (OSError, ssl.SSLError) as e:        # no certificate yet: plain HTTP is better than no server at all (the admin can fix it)
             print("HTTPS is on in the settings, but the certificate can't be used (" + str(e) + ") - serving plain HTTP", flush=True)
     return srv
+
+
+def build_tls(cfg=None):
+    """HTTPS on its own port while HTTP stays on the web port ('HTTP and HTTPS'). -> the server, or None if that mode is not set / not possible."""
+    cfg = cfg or serverconf.load()
+    w = cfg["web"]
+    if w["https"] or not w["https_port"]:
+        return None
+    srv = None
+    try:
+        srv = ThreadingHTTPServer((w["bind"], w["https_port"]), make_handler())
+        srv.socket = _tls_context().wrap_socket(srv.socket, server_side=True)
+        TLS["on"] = True
+        return srv
+    except (OSError, ssl.SSLError) as e:
+        print(f"HTTPS on port {w['https_port']} could not be started ({e}) - only HTTP is served", flush=True)
+        if srv is not None:
+            srv.server_close()
+        return None
 
 
 def run():
@@ -982,6 +1155,9 @@ def run():
     core.db()
     srv = build(cfg)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tls_srv = build_tls(cfg)
+    if tls_srv:
+        threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
     links = None
     if cfg["links"]["enabled"]:
         try:
@@ -991,7 +1167,8 @@ def run():
             print("Parent link server not started:", e, flush=True)
     stop = threading.Event()
     threading.Thread(target=_sync_loop, args=(stop,), daemon=True).start()
-    print(f"SSC Server {VERSION} on {cfg['web']['bind']}:{cfg['web']['port']} ({'https' if TLS['on'] else 'http'})", flush=True)
+    print(f"SSC Server {VERSION} on {cfg['web']['bind']}:{cfg['web']['port']} ({'https' if cfg['web']['https'] and TLS['on'] else 'http'})"
+          + (f" and HTTPS on :{cfg['web']['https_port']}" if tls_srv else ""), flush=True)
     try:
         while True:
             time.sleep(3600)

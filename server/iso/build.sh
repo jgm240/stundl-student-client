@@ -39,6 +39,7 @@ cp core.py ssc.py vault.py jobs.py untis_direct.py ssc_imgen.py ssc_version.py u
 mkdir -p "$WORK/config/includes.chroot/opt/ssc/assets" "$WORK/config/includes.chroot/opt/ssc/classic"; cp classic/*.html "$WORK/config/includes.chroot/opt/ssc/classic/"; cp assets/icon.png "$WORK/config/includes.chroot/opt/ssc/assets/"
 for f in menu_model.py tui.py; do [ -f "$f" ] && cp "$f" "$WORK/config/includes.chroot/opt/ssc/" || true; done
 cp server/*.py server/*.html "$WORK/config/includes.chroot/opt/ssc/server/"
+mkdir -p "$WORK/config/includes.chroot/opt/ssc/server/vendor" && cp server/vendor/* "$WORK/config/includes.chroot/opt/ssc/server/vendor/"
 echo "$VERSION" > "$WORK/config/includes.chroot/opt/ssc/VERSION"
 # which commit this image was built from: the updater offers every later commit as an update
 COMMIT_ID=${GITHUB_SHA:-$(git -C "$REPO" rev-parse HEAD 2>/dev/null || true)}

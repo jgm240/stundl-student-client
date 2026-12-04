@@ -67,7 +67,7 @@ grep -q "SSC-INSTALL-OK" $W/install.log || echo "note: install marker not seen (
 grep -q "INSTALL FAILED\|Traceback" $W/install.log && { echo "INSTALL FAILED"; exit 1; }
 echo "== phase 2: boot the installed system"
 $Q $ACCEL -m 512 $BIOSARG -drive file=$W/disk.qcow2,if=virtio,format=qcow2 -monitor unix:$W/mon.sock,server,nowait -serial file:$W/boot.log -display none \
-   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp:127.0.0.1:18766-:8766 -device virtio-net-pci,netdev=n0 &
+   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp:127.0.0.1:18443-:8443,hostfwd=tcp:127.0.0.1:18766-:8766 -device virtio-net-pci,netdev=n0 &
 for i in $(seq 1 $((90*SLOW))); do curl -fs http://127.0.0.1:18080/health >/dev/null 2>&1 && break; sleep 4; done
 curl -fs http://127.0.0.1:18080/health || { tail -n 60 $W/boot.log; echo "SERVER NOT UP"; exit 1; }
 echo
@@ -125,4 +125,24 @@ print("tls:", t)
 sys.exit(0 if t["serving"] and t["present"] and t["fingerprint"].count(":") == 31 else 1)
 PY
 echo "HTTPS OK (certificate made on the machine, service serving TLS)"
+# HTTP and HTTPS together, with the redirect: HTTP keeps answering /health, any other HTTP address is sent to the HTTPS port, HTTPS answers there
+curl -ksSf -b $W/jar3 -H 'Content-Type: application/json' -d '{"web":{"https":false,"https_port":8443,"redirect_https":true}}' -o /dev/null https://127.0.0.1:18080/api/admin/config
+ok=0
+for i in $(seq 1 30); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:18080/health || true)
+  if [ "$code" = 200 ] && curl -ksS --max-time 5 https://127.0.0.1:18443/health 2>/dev/null | grep -q '"ok": true'; then ok=1; break; fi
+  sleep 3
+done
+if [ "$ok" != 1 ]; then echo "HTTP AND HTTPS TOGETHER DID NOT COME UP"; exit 1; fi
+redir=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 5 http://127.0.0.1:18080/)
+if [ "$redir" != "307 https://127.0.0.1:8443/" ]; then echo "THE REDIRECT IS WRONG: $redir"; exit 1; fi
+curl -ksSf -c $W/jar4 -H 'Content-Type: application/json' -d "{\"name\":\"admin\",\"password\":\"$PW\"}" https://127.0.0.1:18443/api/login -o /dev/null
+curl -ksSf -b $W/jar4 https://127.0.0.1:18443/api/admin/tls -o $W/tls.json
+python3 - "$W/tls.json" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1]))
+print("tls:", {k: t[k] for k in ("mode", "source", "redirect", "https_port", "certbot", "secure_request")})
+sys.exit(0 if t["mode"] == "both" and t["redirect"] and t["secure_request"] and t["certbot"] else 1)
+PY
+echo "HTTP + HTTPS + REDIRECT OK, certbot present"
 echo "ALL INSTALL CHECKS OK ($ARCH)"

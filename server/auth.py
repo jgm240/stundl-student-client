@@ -236,6 +236,35 @@ def change_own_password(name, current, new, con=None, ip=""):
     set_password(name, new, con, who=name)
 
 
+def verify_admin(name, password, ip="", con=None, what="terminal"):
+    """Is this a server administrator (no space, not disabled) and the password right? Used before anything that is a lot more than a normal
+    sign-in (a shell). Wrong tries are throttled per name and per address, and recorded. -> True, or AuthError."""
+    con = con or db()
+    now = time.time()
+    keys = [("ip", ip), (what + ":" + name, name)]
+    if _blocked(keys, now):
+        audit(con, name, what + "-throttled", "", ip)
+        raise AuthError("Too many attempts. Wait a little and try again.")
+    row = con.execute("select role, pw, disabled, coalesce(space,'') from accounts where name=?", (name,)).fetchone()
+    ok = bool(row) and not row[2] and row[0] == "admin" and not row[3] and check_password(password or "", row[1])
+    if not row:
+        hash_password(password or "")                         # similar work for unknown names
+    if not ok:
+        for k in keys:
+            _FAILS.setdefault(k, []).append(now)
+        audit(con, name, what + "-auth-failed", "", ip)
+        raise AuthError("Wrong password.")
+    for k in keys:
+        _FAILS.pop(k, None)
+    return True
+
+
+def recent_events(name, event, seconds, con=None, now=None):
+    """How many audit entries of this kind this account has in the last `seconds` (the root helper has no memory between sessions)."""
+    con = con or db()
+    return con.execute("select count(*) from audit where who=? and event=? and at>?", (name, event, (now or time.time()) - seconds)).fetchone()[0]
+
+
 def set_password(name, password, con=None, who="console"):
     con = con or db()
     row = con.execute("select role from accounts where name=?", (name,)).fetchone()

@@ -39,7 +39,7 @@ const api=async(p,b)=>{const r=await fetch(p,b===undefined?{}:{method:"POST",hea
   if(r.status===403||r.status===401){location.href="/";throw 0}if(!r.ok){throw new Error(j.error||("HTTP "+r.status))}return j};
 const say=(t,ok=true)=>{const m=$("#msg");m.className="msg "+(ok?"ok":"err");m.textContent=t;if(ok)setTimeout(()=>m.className="msg",5000)};
 const run=async(f,okmsg)=>{try{await f();if(okmsg)say(okmsg);await show(tab)}catch(e){if(e)say(e.message,false)}};
-let S=null,C=null,tab="Overview";const TABS=["Overview","Accounts","Children","Spaces","Network","Web & links","SSH","Power","System","Notifications","WebUntis","Activity"];
+let S=null,C=null,tab="Overview";const TABS=["Overview","Accounts","Children","Spaces","Network","Web & links","SSH","Power","System","Terminal","Notifications","WebUntis","Activity"];
 const when=t=>t?new Date(t*1000).toLocaleString("en-GB"):"never";
 async function logout(){await api("/api/logout",{});location.href="/"}
 async function show(t){tab=t;[S,C]=await Promise.all([api("/api/admin/status"),api("/api/admin/config")]);
@@ -95,17 +95,20 @@ Network:()=>`<h1>Network</h1><p class="sub">Careful: a wrong static address can 
  <p class="sub">Careful: if you change this while connected over Wi-Fi, the server may get a new address. Find it on the console with <code>ssconfig showip</code>.</p>`
  :`<p class="sub" style="margin:0">No Wi-Fi card was found in this machine.</p>`}</div>
  <h2>Current addresses</h2><div class="card">${S.addresses.map(a=>`<div class="kv"><span>${esc(a[0])}</span><b>${esc(a[1])}</b></div>`).join("")||"-"}</div>`,
-"Web & links":()=>`<h1>Web & links</h1><p class="sub">The web interface and the optional sign-in-free wall-display links.</p>${apply()}
+"Web & links":async()=>{const T=await api("/api/admin/tls");return `<h1>Web & links</h1><p class="sub">The web interface and the optional sign-in-free wall-display links.</p>${apply()}
  <div class="card"><div class="row"><div><label>Web port</label><input id="wp" type="number" value="${C.web.port}" style="width:100px"></div><div><label>Listen on</label><input id="wb" value="${esc(C.web.bind)}" size="14"></div>
  <div><label>Session length (hours)</label><input id="sh" type="number" value="${C.web.session_hours}" style="width:90px"></div></div>
- <div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("hs",C.web.https)} HTTPS (encrypted; a certificate is made on this machine - browsers warn once)</label></div>
- <p class="sub" style="margin:0 0 6px">After you turn HTTPS on or off the address changes to <code>https://…</code> / <code>http://…</code> on the same port. Compare the fingerprint the browser shows with the one under <b>System</b>.</p>
+ <div class="row"><div><label>HTTPS</label><select id="hm" onchange="hmChange()"><option value="off" ${!C.web.https&&!C.web.https_port?"selected":""}>Off - HTTP only</option>
+ <option value="both" ${!C.web.https&&C.web.https_port?"selected":""}>HTTP and HTTPS together (HTTPS is optional)</option><option value="only" ${C.web.https?"selected":""}>HTTPS only</option></select></div>
+ <div id="hpw" style="display:${!C.web.https&&C.web.https_port?"block":"none"}"><label>HTTPS port</label><input id="hp" type="number" value="${C.web.https_port||8443}" style="width:100px"></div></div>
+ <div class="row" id="hrw" style="display:${!C.web.https&&C.web.https_port?"flex":"none"}"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("hr",C.web.redirect_https)} Redirect HTTP to HTTPS (visitors of the http:// address are sent to the https:// one)</label></div>
+ <p class="sub" style="margin:0 0 6px">With <b>HTTP and HTTPS together</b> the usual address keeps working and HTTPS is available on its own port - nobody is locked out. The certificate is under <b>Certificate</b> below.</p>
  <div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("fw",C.firewall.enabled)} Firewall on (only the web, link and SSH ports are open)</label></div>
  <div class="row"><button class="b p" onclick="saveWeb()">Save</button></div></div>
  <h2>Wall-display links</h2><div class="card"><div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("le",C.links.enabled)} Allow links (no sign-in)</label>
  <label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("ll",C.links.long)} Require long links (64 characters)</label>
  <div><label>Link port</label><input id="lp" type="number" value="${C.links.port}" style="width:100px"></div>
- <div><label>Links expire after (days, 0 = never)</label><input id="lx" type="number" min="0" value="${C.links.expire_days}" style="width:120px"></div><button class="b p" onclick="saveLinks()">Save</button></div></div>`,
+ <div><label>Links expire after (days, 0 = never)</label><input id="lx" type="number" min="0" value="${C.links.expire_days}" style="width:120px"></div><button class="b p" onclick="saveLinks()">Save</button></div></div>${certCard(T)}`},
 SSH:()=>`<h1>SSH</h1><p class="sub">Remote console access for administrators. Changes are checked with <code>sshd -t</code> before they are used.</p>${apply()}
  <div class="card"><div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("se",C.ssh.enabled)} SSH enabled</label><div><label>Port</label><input id="sp" type="number" value="${C.ssh.port}" style="width:90px"></div></div>
  <div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("sr",C.ssh.permit_root)} Allow the root user to log in</label>
@@ -176,6 +179,21 @@ Spaces:()=>`<h1>Spaces</h1><p class="sub">A space is a separate part of this ser
   <div class="row"><button class="b" onclick="spRename('${esc(sp.id)}')">Rename</button><button class="b d" onclick="spRemove('${esc(sp.id)}')">Remove space</button></div></div>`}).join("")||"<div class='card'><p class='sub' style='margin:0'>No space yet.</p></div>"}
  <h2>New space</h2><div class="card"><div class="row"><div><label>Short name (letters, digits, -)</label><input id="spi" placeholder="class-3b" maxlength="20"></div><div><label>Shown as</label><input id="spl" placeholder="Class 3B" maxlength="40"></div><button class="b p" onclick="spAdd()">Create</button></div>
  <p class="sub">Create the space, then add its first administrator here. After that the space administrator adds the students (<b>/space</b>). A space can only be removed when it is empty. Accounts and children outside every space keep working as before.</p></div>`,
+Terminal:async()=>{const T=await api("/api/admin/terminal/status");
+ const warn=(x)=>`<div class="card" style="border-color:var(--warn)"><b>⚠️</b> ${x}</div>`;
+ let body="";
+ if(!T.enabled){body=`<div class="card"><p class="sub" style="margin-top:0">The terminal is <b>switched off</b>. When it is on, you can open a shell here in the browser, as your own Linux account <code>${esc(T.name)}</code>, and use <code>sudo</code> from it. That is full control of this machine through a web page, so it is off until you decide.</p>
+  ${!T.secure?warn("This page is on <b>plain HTTP</b>: the shell and your password would travel unencrypted on this network. Turn on HTTPS under Web & links (\"HTTP and HTTPS together\" keeps HTTP working) and open this page over https://, or accept it below."):""}
+  <div class="row"><div><label>Your password, to confirm</label><input id="tpw" type="password" autocomplete="current-password"></div>
+  ${!T.secure?`<label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" id="tah" ${T.allow_http?"checked":""}> I understand, allow it over plain HTTP</label>`:""}<button class="b p" onclick="termSwitch(true)">Turn the terminal on</button></div></div>`}
+ else{body=`${!T.secure&&!T.allow_http?warn("This page is on plain HTTP and the terminal is not allowed over HTTP, so it refuses to open. Open this page over https://, or allow plain HTTP below."):""}${!T.secure?`<div class="card"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" id="tah2" ${T.allow_http?"checked":""}> Allow the terminal over plain HTTP (the shell and your password are then unencrypted)</label> <button class="b" onclick="termHttp()">Save</button></div>`:""}
+  ${!T.unix.ok?warn(esc(T.unix.reason)):""}${!T.helper?warn("The terminal helper's socket is not open (<code>systemctl status ssc-terminal.socket</code>). It opens a few seconds after the terminal is switched on; if it stays closed, check the entry under Overview → last system change."):""}
+  <div class="card"><div class="row"><div><label>Your password (asked every time)</label><input id="tpw" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')termOpen()"></div>
+  <button class="b p" onclick="termOpen()" ${T.unix.ok&&T.helper&&(T.secure||T.allow_http)?"":"disabled"}>Open a shell as ${esc(T.name)}</button><button class="b" id="tclose" style="display:none" onclick="termClose()">Close</button></div>
+  <div id="tmsg" class="sub"></div><div id="term" style="display:none;height:460px;margin-top:10px;background:#0b0f17;border-radius:10px;padding:8px;overflow:hidden"></div>
+  <p class="sub">The shell runs as the Linux user <code>${esc(T.name)}</code>; <code>sudo</code> asks for that user's Linux password. A session ends after ${T.idle_minutes} idle minutes. Opening and closing is written to <b>Activity</b>. ${T.active} open now.</p></div>
+  <div class="row"><label class="sub" style="display:inline-flex;gap:8px;align-items:center">Password to turn it off <input id="tpw2" type="password" autocomplete="current-password"></label><button class="b d" onclick="termSwitch(false)">Turn the terminal off</button></div>`}
+ return `<h1>Terminal</h1><p class="sub">A shell on this machine, in your browser - for server administrators only.</p>${body}`},
 Notifications:async()=>{const [m,h]=[await api("/api/admin/mail"),C.health];const M=C.mail,kinds={timetable:"Timetable changes (cancelled, room, substitute)",homework:"New homework",exam:"New exams",grade:"New grades"};
  return `<h1>Notifications</h1><p class="sub">The server can e-mail what changes at school, a daily summary, and warnings about the machine itself.</p>
  <h2>E-mail</h2><div class="card"><div class="row"><label style="display:inline-flex;gap:8px;align-items:center;color:var(--text)">${chk("me",M.enabled)} Send e-mails</label></div>
@@ -249,6 +267,53 @@ async function moveAcc(n){const ids=S.spaces.map(s=>s.id+" ("+s.label+")").join(
  try{await api("/api/admin/accounts/space",{name:n,space:v.trim().split(" ")[0]});say("Moved");show("Accounts")}catch(e){say(e.message,false)}}
 async function kidSpace(id){const v=prompt("Put this child into which space? ("+(S.spaces.map(s=>s.id).join(", ")||"no spaces yet")+")\nEmpty = no space.","");if(v===null)return;
  try{await api("/api/admin/profiles",{action:"space",id,space:v.trim()});show("Children")}catch(e){say(e.message,false)}}
+let TERM=null;
+async function termSwitch(on){const pw=(document.getElementById(on?"tpw":"tpw2")||{}).value||"";if(!pw)return say("Enter your password to confirm.",false);
+ if(on&&!confirm("Turn the terminal on? Anyone who can sign in as a server administrator here and knows the password gets a shell on this machine."))return;
+ try{const body={enabled:on,password:pw};if(on&&$("#tah"))body.allow_http=$("#tah").checked;await api("/api/admin/terminal/enable",body);say(on?"The terminal is on.":"The terminal is off.");show("Terminal")}catch(e){say(e.message,false)}}
+async function termHttp(){const pw=($("#tpw2")||{}).value||"";if(!pw)return say("Enter your password in the box below (\"Password to turn it off\") to change this.",false);
+ try{await api("/api/admin/terminal/enable",{enabled:true,password:pw,allow_http:$("#tah2").checked});say("Saved.");show("Terminal")}catch(e){say(e.message,false)}}
+const termLoad=()=>new Promise((ok,bad)=>{if(window.Terminal&&window.FitAddon)return ok();
+ const css=document.createElement("link");css.rel="stylesheet";css.href="/vendor/xterm.css";document.head.appendChild(css);
+ const add=(src)=>new Promise((res,rej)=>{const s=document.createElement("script");s.src=src;s.onload=res;s.onerror=()=>rej(new Error("could not load "+src));document.head.appendChild(s)});
+ add("/vendor/xterm.js").then(()=>add("/vendor/addon-fit.js")).then(ok,bad)});
+async function termOpen(){const pw=$("#tpw").value;if(!pw)return say("Enter your password.",false);termClose(true);
+ try{await termLoad()}catch(e){return say(e.message,false)}
+ const box=$("#term"),msg=$("#tmsg");box.style.display="block";box.innerHTML="";msg.textContent="Connecting…";
+ const term=new Terminal({cursorBlink:true,fontSize:14,convertEol:false,scrollback:5000,theme:{background:"#0b0f17"}}),fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open(box);fit.fit();
+ const ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/admin/terminal");ws.binaryType="arraybuffer";
+ TERM={ws,term,fit,on:()=>{}};const enc=new TextEncoder();
+ ws.onopen=()=>{ws.send(JSON.stringify({t:"auth",password:pw,rows:term.rows,cols:term.cols}));$("#tpw").value=""};
+ ws.onmessage=ev=>{if(typeof ev.data==="string"){const m=JSON.parse(ev.data);
+   if(m.t==="ready"){msg.textContent="Connected as "+m.user+".";$("#tclose").style.display="inline-block";term.focus()}
+   else if(m.t==="error"){msg.textContent=m.message;msg.style.color="var(--bad)";term.dispose();box.style.display="none"}
+   else if(m.t==="exit"){msg.textContent="The session ended ("+m.reason+").";msg.style.color=""}}
+  else term.write(new Uint8Array(ev.data))};
+ ws.onclose=()=>{if(msg.textContent==="Connecting…")msg.textContent="The connection was refused (is HTTPS on? is the terminal switched on?).";$("#tclose")&&($("#tclose").style.display="none")};
+ term.onData(d=>{if(ws.readyState===1)ws.send(enc.encode(d))});
+ const resize=()=>{try{fit.fit();if(ws.readyState===1)ws.send(JSON.stringify({t:"resize",rows:term.rows,cols:term.cols}))}catch(e){}};
+ window.addEventListener("resize",resize);TERM.off=()=>window.removeEventListener("resize",resize)}
+function termClose(quiet){if(TERM){try{TERM.ws.close()}catch(e){}try{TERM.off&&TERM.off()}catch(e){}TERM=null}if(!quiet&&$("#tmsg"))$("#tmsg").textContent="Closed."}
+const certCard=T=>{const s=T.settings,src={"self-signed":"Self-signed (made on this machine)",custom:"Your own certificate",letsencrypt:"Let's Encrypt"}[T.source]||T.source,exp=T.days_left!=null?` · ${T.days_left} days left`:"";
+ return `<h2>Certificate</h2><div class="card"><div class="kv"><span>In use</span><b>${esc(src)}${T.self_signed?" (browsers warn about it)":""}</b></div>
+ <div class="kv"><span>For</span><b>${esc(T.subject||(T.present?"-":"none yet"))}</b></div><div class="kv"><span>Issued by</span><b>${esc(T.issuer||"-")}</b></div>
+ <div class="kv"><span>Valid until</span><b>${esc(T.not_after||"-")}${exp}</b></div>${T.fingerprint?`<div class="kv"><span>Fingerprint</span><b style="word-break:break-all;font-size:12px">${esc(T.fingerprint)}</b></div>`:""}
+ <p class="sub">HTTPS is ${T.mode==="off"?"off - the certificate is used once you turn it on above":"on"}. ${T.secure_request?"You are using HTTPS now.":"You are on plain HTTP now - certificates and keys you send from this page travel unencrypted; use the console (<code>ssconfig https cert</code>) or open this page over HTTPS first."}</p>
+ <div class="row"><label>Your password (to change the certificate)</label><input id="cpw" type="password" autocomplete="current-password"></div>
+ <h2 style="margin:14px 2px 8px">Let's Encrypt (a real, trusted certificate)</h2>
+ <div class="row"><div><label>Domain of this server</label><input id="led" placeholder="school.example.org" value="${esc(s.domain)}"></div><div><label>E-mail (expiry notices)</label><input id="lem" placeholder="you@example.org" value="${esc(s.email)}"></div>
+ <label style="display:inline-flex;gap:6px;align-items:center;color:var(--text)">${chk("les",s.staging)} test run (staging, not trusted)</label><button class="b p" onclick="certLe()">Get the certificate</button></div>
+ ${T.certbot===false?`<p class="sub" style="color:var(--bad)">certbot is not installed on this machine, so Let's Encrypt is not available here (the SSC Server image includes it; <code>apt install certbot</code> otherwise).</p>`:""}
+ <p class="sub">Needs a real domain name that points to this server, and port 80 from the internet must reach this web service (forward port 80 to port ${C.web.port}). Renewed automatically every night. Not tested here against Let's Encrypt itself.</p>
+ <h2 style="margin:14px 2px 8px">Your own certificate</h2>
+ <div class="row"><div style="flex:1"><label>Certificate (with its chain), PEM</label><textarea id="cc" rows="4" style="width:100%;font:12px ui-monospace,monospace" placeholder="-----BEGIN CERTIFICATE-----"></textarea></div></div>
+ <div class="row"><div style="flex:1"><label>Private key, PEM (without a passphrase)</label><textarea id="ck" rows="4" style="width:100%;font:12px ui-monospace,monospace" placeholder="-----BEGIN PRIVATE KEY-----"></textarea></div></div>
+ <div class="row"><button class="b p" onclick="certCustom()">Use this certificate</button><button class="b" onclick="certSelf()">Go back to the self-signed one</button></div></div>`};
+async function certCall(path,body){const pw=$("#cpw").value;if(!pw)return say("Enter your password first.",false);
+ try{await api("/api/admin/tls/"+path,{...body,password:pw});$("#cpw").value="";if($("#ck"))$("#ck").value="";say("Requested - applying (a certificate from Let's Encrypt can take a minute). Check Overview → last system change.");setTimeout(()=>show("Web & links"),4000)}catch(e){say(e.message,false)}}
+const certLe=()=>certCall("letsencrypt",{domain:$("#led").value,email:$("#lem").value,staging:$("#les").checked});
+const certCustom=()=>certCall("custom",{cert:$("#cc").value,key:$("#ck").value});
+const certSelf=()=>{if(confirm("Replace the certificate by a new self-signed one?"))certCall("selfsigned",{})};
 function newpw(n){const p=prompt("New password for "+n+":");if(p)run(()=>api("/api/admin/accounts/password",{name:n,password:p}),"Password changed")}
 function saveSections(){const g=r=>[...document.querySelectorAll(`input[data-r=${r}]:checked`)].map(i=>i.value);cfg({sections:{guest:g("guest"),user:g("user")}},"Saved")}
 function saveNet(){cfg({network:{hostname:$("#hn").value,mode:$("#nm").value,interface:$("#if").value,address:$("#ad")?$("#ad").value:"",gateway:$("#gw")?$("#gw").value:"",dns:($("#dn")?$("#dn").value:"")}},"Saved - applying…")}
@@ -285,7 +350,8 @@ async function restoreBackup(f){if(!f)return;let j;try{j=JSON.parse(await f.text
   try{await api("/api/admin/restore",{settings:j.settings});say("Settings restored - applying…");setTimeout(()=>show("System"),1500)}catch(e){say(e.message,false)}}
 function savePower(){cfg({power:{lid:$("#pl").value,block_sleep:$("#pb").checked}},"Saved - applying…")}
 function saveAuto(){cfg({console:{autologin_user:$("#ale").checked?$("#alu").value.trim():""}},"Saved - applies at the next boot")}
-function saveWeb(){cfg({web:{port:+$("#wp").value,bind:$("#wb").value,session_hours:+$("#sh").value,https:$("#hs").checked},firewall:{enabled:$("#fw").checked}},"Saved - the service restarts. If you changed HTTPS, open the address again with "+($("#hs").checked?"https://":"http://")+" in front.")}
+function hmChange(){const m=$("#hm").value;$("#hpw").style.display=m==="both"?"block":"none";$("#hrw").style.display=m==="both"?"flex":"none"}
+function saveWeb(){cfg({web:{port:+$("#wp").value,bind:$("#wb").value,session_hours:+$("#sh").value,https:$("#hm").value==="only",https_port:$("#hm").value==="both"?+$("#hp").value:0,redirect_https:$("#hm").value==="both"&&$("#hr").checked},firewall:{enabled:$("#fw").checked}},"Saved - the service restarts. If you chose HTTPS only or turned the redirect on, this page moves to https:// (your browser will warn once about a self-signed certificate).")}
 function saveLinks(){cfg({links:{enabled:$("#le").checked,long:$("#ll").checked,port:+$("#lp").value,expire_days:+$("#lx").value}},"Saved")}
 function saveSsh(){cfg({ssh:{enabled:$("#se").checked,port:+$("#sp").value,permit_root:$("#sr").checked,password_auth:$("#spw").checked,allow_users:$("#su").value}},"Saved - applying…")}
 show("Overview").catch(()=>{});

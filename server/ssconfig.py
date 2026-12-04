@@ -16,7 +16,8 @@
   ssconfig mail status|password|test|digest   e-mail about changes, homework, exams; daily summary; alerts
   ssconfig profile list|add|rename|remove     several children / schools (WebUntis keys): ssconfig untis --profile ID
   ssconfig space list|add|rename|remove|admin|student   separate parts of the server, each with its own administrators and students
-  ssconfig https on|off|status  encrypted web panel (certificate made on this machine)
+  ssconfig terminal on|off|status   a shell in the Admin Panel (server administrators)
+  ssconfig https status|off|on|both|redirect|cert|letsencrypt|selfsigned|renew   HTTPS: HTTP and HTTPS together, redirect, real certificates
   ssconfig autoupdate on [HH:MM]|off|status   install new releases by itself, with roll-back
   ssconfig account limits NAME [--expires DATE] [--sections ..] [--children ..]
   ssconfig backup [FILE] | restore FILE    save / put back the settings
@@ -98,9 +99,13 @@ def apply_parts(parts):
 
 def changed(old, new):
     parts = [k for k in ("network", "ssh", "firewall", "web", "links", "console", "power", "schedule") if old[k] != new[k]]
+    if old["terminal"]["enabled"] != new["terminal"]["enabled"]:
+        parts.append("terminal")
+    if old["tls"] != new["tls"] and "tls" not in parts:
+        parts.append("tls")
     if (old["wifi"] != new["wifi"] or old["power"]["wol"] != new["power"]["wol"]) and "network" not in parts:
         parts.append("network")
-    return parts + (["firewall"] if (old["web"]["port"], old["links"]) != (new["web"]["port"], new["links"]) else [])
+    return parts + (["firewall"] if (old["web"]["port"], old["web"]["https_port"], old["links"]) != (new["web"]["port"], new["web"]["https_port"], new["links"]) else [])
 
 
 def set_setting(path, value):
@@ -591,6 +596,29 @@ def cmd_space(args):
     return 0
 
 
+def cmd_terminal(args):
+    """ssconfig terminal on [--yes] | off | status   a shell in the Admin Panel's Terminal tab (server administrators; their password each time)"""
+    sub = args[0] if args else "status"
+    cfg = serverconf.load()
+    tm = cfg["terminal"]
+    if sub == "on":
+        plain = not cfg["web"]["https"] and not cfg["web"]["https_port"]
+        warn = ("\nHTTPS is off: the shell and the password would travel unencrypted over this network (ssconfig https both turns HTTPS on without giving up HTTP)." if plain else "")
+        if "--yes" not in args and input("Anyone who can sign in to the Admin Panel as a server administrator and knows the password gets a shell on this machine." + warn
+                                         + "\nTurn the terminal on? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return 1
+        _change(lambda c: c["terminal"].update(enabled=True, allow_http=True if plain or tm["allow_http"] else False))
+        return 0
+    if sub == "off":
+        set_setting("terminal.enabled", "false")
+        return 0
+    print("Terminal:", "ON" if tm["enabled"] else "off", f"| HTTPS {'on' if cfg['web']['https'] else 'off'} | session ends after {tm['idle_minutes']} idle minutes",
+          "| allowed over plain HTTP (!)" if tm["allow_http"] else "")
+    print("Change the idle time:  ssconfig set terminal.idle_minutes 30")
+    return 0
+
+
 def cmd_untis(_=None):
     import untis_direct
     print("Paste the Untis Mobile link (untis://setschool?...), or just press Enter to type the four values one by one.")
@@ -967,17 +995,81 @@ def cmd_profile(args):
         return 1
 
 
+def _change(mutator):
+    """Change the settings in one go, save, and apply what needs applying (like set_setting, for several fields)."""
+    old = serverconf.load()
+    cfg = json.loads(json.dumps(old))
+    mutator(cfg)
+    new = serverconf.save(cfg)
+    fix_owner()
+    apply_parts(sorted(set(changed(old, new))))
+    return new
+
+
 def cmd_https(args):
-    """ssconfig https on | off | status   (a certificate is made on this machine; browsers warn once - check the fingerprint)"""
+    """ssconfig https status | off | on | both [PORT] | redirect on|off | selfsigned | cert FULLCHAIN KEY | letsencrypt DOMAIN EMAIL [--staging] | renew
+       off: HTTP only | on: HTTPS only on the web port | both: HTTP on the web port AND HTTPS on its own port (default 8443)
+       redirect: in 'both' mode send HTTP visitors to the HTTPS address
+       cert / letsencrypt / selfsigned: which certificate HTTPS uses (browsers trust the first two)"""
     import tls
-    sub = args[0] if args else "status"
-    if sub in ("on", "off"):
-        set_setting("web.https", "true" if sub == "on" else "false")
-        return 0
+    sub, rest = (args[0], args[1:]) if args else ("status", [])
+    try:
+        if sub == "off":
+            _change(lambda c: c["web"].update(https=False, https_port=0, redirect_https=False))
+        elif sub == "on":
+            _change(lambda c: c["web"].update(https=True, redirect_https=False))
+        elif sub == "both":
+            port = int(rest[0]) if rest and rest[0].isdigit() else (serverconf.load()["web"]["https_port"] or 8443)
+            _change(lambda c: c["web"].update(https=False, https_port=port))
+        elif sub == "redirect" and rest[:1] in (["on"], ["off"]):
+            _change(lambda c: c["web"].update(redirect_https=rest[0] == "on"))
+        elif sub == "selfsigned":
+            _change(lambda c: c["tls"].update(source="self-signed"))
+            apply_parts(["tls"])
+        elif sub == "cert" and len(rest) == 2:
+            cert, key = tls.clean_pem(Path(rest[0]).read_text(), Path(rest[1]).read_text())
+            import tempfile
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "c").write_text(cert)
+                (Path(d) / "k").write_text(key)
+                tls.check_pair(Path(d) / "c", Path(d) / "k")
+            tls.stage(cert, key)
+            fix_owner()
+            _change(lambda c: c["tls"].update(source="custom"))
+            apply_parts(["tls"])
+        elif sub == "letsencrypt" and len(rest) >= 2:
+            _change(lambda c: c["tls"].update(source="letsencrypt", domain=rest[0], email=rest[1], staging="--staging" in rest))
+            apply_parts(["tls"])
+            print("Let's Encrypt must reach this server: the domain has to point here and port 80 from the internet must reach the web port.")
+        elif sub == "renew":
+            cfg = serverconf.load()
+            if cfg["tls"]["source"] != "letsencrypt":
+                print("The certificate does not come from Let's Encrypt.")
+                return 0
+            if os.geteuid() != 0 and not os.environ.get("SSC_ROOT"):
+                print("renewing needs root")
+                return 1
+            note, did = tls.letsencrypt(cfg["tls"]["domain"], cfg["tls"]["email"], cfg["tls"]["staging"], renew=True)
+            print(note)
+            if did:
+                subprocess.run(["systemctl", "restart", "ssc-server"])
+            return 0
+        elif sub != "status":
+            print(cmd_https.__doc__)
+            return 2
+    except (ValueError, RuntimeError, OSError) as e:
+        print("Error:", e)
+        return 1
+    cfg = serverconf.load()
     d = tls.describe()
-    print("HTTPS:", "on" if serverconf.load()["web"]["https"] else "off", "| certificate:", "present" if d["present"] else "not made yet")
+    print("HTTPS:", {"off": "off (HTTP only)", "only": "only (HTTP is not served)", "both": f"HTTP and HTTPS (HTTPS on port {cfg['web']['https_port']})"}[serverconf.https_mode(cfg)],
+          "| redirect HTTP to HTTPS:", "on" if cfg["web"]["redirect_https"] else "off")
+    print("Certificate source:", cfg["tls"]["source"], f"({cfg['tls']['domain']})" if cfg["tls"]["domain"] else "", "| certificate:", "present" if d["present"] else "not made yet")
+    info = tls.details()
+    if info["subject"]:
+        print(f"  for {info['subject']}  from {info['issuer']}  until {info['not_after']}" + (f" ({info['days_left']} days)" if info["days_left"] is not None else ""))
     if d["fingerprint"]:
-        print("Fingerprint (SHA-256):", d["fingerprint"])
+        print("  fingerprint (SHA-256):", d["fingerprint"])
     return 0
 
 
@@ -1077,6 +1169,8 @@ def main(argv=None):
             return cmd_space(rest)
         if c == "https":
             return cmd_https(rest)
+        if c == "terminal":
+            return cmd_terminal(rest)
         if c == "autoupdate":
             return cmd_autoupdate(rest)
         if c == "backup":
