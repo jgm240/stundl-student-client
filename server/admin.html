@@ -45,7 +45,12 @@ async function logout(){await api("/api/logout",{});location.href="/"}
 async function show(t){tab=t;[S,C]=await Promise.all([api("/api/admin/status"),api("/api/admin/config")]);
   $("#ver").textContent="v"+S.version+" · up "+Math.round(S.uptime/60)+" min";
   $("#nav").innerHTML=TABS.map(x=>`<button class="${x===t?"on":""}" onclick="show('${x}')">${x}</button>`).join("");
-  $("#page").innerHTML=await PAGES[t]();if($("#gh"))ghLoad()}
+  $("#page").innerHTML=await PAGES[t]();if(S.edition==="windows")winTrim();if($("#gh"))ghLoad()}
+/* the Windows program: the machine is Windows' business, so its sections are taken out */
+const WIN_TABS=["Network","SSH","Power","Terminal","Files"],WIN_SECTIONS=["Updates","GitHub account","Certificate","Services","Power","Logs"];
+function winTrim(){$("#nav").querySelectorAll("button").forEach(b=>{if(WIN_TABS.includes(b.textContent))b.remove()});
+  $("#page").querySelectorAll("h2").forEach(h=>{if(!WIN_SECTIONS.some(n=>h.textContent.trim().startsWith(n)))return;while(h.nextElementSibling&&h.nextElementSibling.tagName!=="H2")h.nextElementSibling.remove();h.remove()});
+  const fw=$("#fw");if(fw)fw.closest(".row").style.display="none"}
 const cfg=async(patch,msg)=>run(()=>api("/api/admin/config",patch),msg);
 const chk=(id,v)=>`<input type="checkbox" id="${id}" ${v?"checked":""}>`;
 const apply=()=>S.apply?`<div class="card"><b>Last system change:</b> ${esc(S.apply.ok?"applied":"problem")} · ${esc((S.apply.messages||[]).join("; "))}</div>`:"";

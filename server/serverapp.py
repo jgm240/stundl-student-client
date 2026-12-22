@@ -20,6 +20,10 @@ import ssc
 from ssc_version import VERSION
 HERE = Path(__file__).resolve().parent
 START = time.time()
+ON_APPLY = None                      # Windows edition: called when the web server has to restart for new settings
+WINDOWS_MISSING = ("/api/admin/terminal", "/api/admin/files", "/api/terminal", "/api/files", "/api/admin/power", "/api/admin/service", "/api/admin/wifi",
+                   "/api/admin/wol", "/api/admin/waketest", "/api/admin/logs", "/api/admin/github", "/api/update/", "/api/admin/tls/letsencrypt",
+                   "/api/admin/tls/localca", "/api/admin/tls/selfsigned", "/api/admin/tls/custom")
 TLS = {"on": False}                  # is this process serving HTTPS on any port (it falls back to HTTP if there is no usable certificate)
 
 
@@ -45,6 +49,10 @@ def addresses():
 
 def request_apply(parts):
     """Ask the root helper to apply system settings (network, ssh, firewall, web restart)."""
+    if serverconf.windows_edition():                       # no root helper: only the web server itself has something to redo
+        if ON_APPLY and {"web", "links", "tls"} & set(parts):
+            ON_APPLY()
+        return
     d = serverconf.state_dir() / "apply"
     d.mkdir(parents=True, exist_ok=True)
     tmp = d / ".request.tmp"
@@ -127,6 +135,8 @@ def make_member(space, role, name, password, label="", profiles=(), who="console
 
 def collect_alerts(cfg):
     """Everything wrong with the machine right now (see health.py)."""
+    if serverconf.windows_edition():          # these are checks of the Linux machine
+        return []
     import health
     import sysinfo
     info = sysinfo.info(serverconf.system_root())
@@ -303,9 +313,18 @@ def make_handler():
             return self.send(302, "", "text/plain", {"Location": to})
 
         # ---- GET
+        def not_on_windows(self, path):
+            """Windows edition: answer (and -> True) for what only the Linux server can do."""
+            if serverconf.windows_edition() and path.startswith(WINDOWS_MISSING):
+                self.j(404, {"error": "not available in the Windows edition"})
+                return True
+            return False
+
         def do_GET(self):
             u = urlparse(self.path)
             if self.maybe_redirect(u.path):
+                return
+            if self.not_on_windows(u.path):
                 return
             if u.path.startswith("/.well-known/acme-challenge/"):
                 import tls
@@ -421,6 +440,8 @@ def make_handler():
         def do_POST(self):
             u = urlparse(self.path)
             if self.maybe_redirect(u.path):
+                return
+            if self.not_on_windows(u.path):
                 return
             s0 = self.sess()
             denied = self.gate("POST", u.path, s0)
@@ -897,7 +918,7 @@ def make_handler():
                 expired, ends = core.parent_link_expiry()
                 links["expires_at"], links["expired"] = ends, expired
                 spaces = [dict(s_, profiles=len(core.profile_ids(s_["id"])), accounts=len(auth.accounts_in(s_["id"]))) for s_ in core.space_list()]
-                return self.j(200, {"profiles": kids, "spaces": spaces, "autoupdate": autoupdate.last(), "version": VERSION, "uptime": int(time.time() - START), "addresses": addrs,
+                return self.j(200, {"edition": "windows" if serverconf.windows_edition() else "linux", "profiles": kids, "spaces": spaces, "autoupdate": autoupdate.last(), "version": VERSION, "uptime": int(time.time() - START), "addresses": addrs,
                                     "urls": serverconf.server_urls(cfg, addrs), "hostname": cfg["network"]["hostname"], "links": links,
                                     "accounts": auth.accounts(), "untis": untis_direct.describe(), "synced_at": state["synced_at"],
                                     "apply": apply_result(), "sync": ssc.SYNC,
@@ -1296,7 +1317,7 @@ def tick(state, now=None, wall=None):
     except Exception as e:
         _log("health check failed: " + str(e))
     try:
-        if autoupdate.due(cfg, wall):
+        if not serverconf.windows_edition() and autoupdate.due(cfg, wall):
             import updater
             _log("automatic update: " + autoupdate.run(cfg, updater.check, request_apply, wall))
     except Exception as e:
@@ -1320,7 +1341,7 @@ def _tls_context():
 def build(cfg=None):
     """The web port: plain HTTP, or HTTPS-only if the settings say so."""
     cfg = cfg or serverconf.load()
-    srv = ThreadingHTTPServer((cfg["web"]["bind"], cfg["web"]["port"]), make_handler())
+    srv = Server((cfg["web"]["bind"], cfg["web"]["port"]), make_handler())
     TLS["on"] = False
     if cfg["web"]["https"]:
         try:
@@ -1339,7 +1360,7 @@ def build_tls(cfg=None):
         return None
     srv = None
     try:
-        srv = ThreadingHTTPServer((w["bind"], w["https_port"]), make_handler())
+        srv = Server((w["bind"], w["https_port"]), make_handler())
         srv.socket = _tls_context().wrap_socket(srv.socket, server_side=True)
         TLS["on"] = True
         return srv
@@ -1350,29 +1371,63 @@ def build_tls(cfg=None):
         return None
 
 
+class Server(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR would let a second program take over a port that is already in use
+    allow_reuse_address = os.name != "nt"
+
+
+class Service:
+    """The running web servers and the background sync, with start() and stop()."""
+
+    def __init__(self):
+        self.servers, self.stopping, self.info = [], None, ""
+
+    @property
+    def running(self):
+        return bool(self.servers)
+
+    def start(self):
+        cfg = serverconf.load()
+        sync_core_settings(cfg)
+        core.db()
+        servers = [build(cfg)]
+        try:
+            tls_srv = build_tls(cfg)
+            if tls_srv:
+                servers.append(tls_srv)
+            if cfg["links"]["enabled"]:
+                try:
+                    servers.append(Server((cfg["web"]["bind"], cfg["links"]["port"]), ssc.make_parent_handler()))
+                except OSError as e:
+                    print("Parent link server not started:", e, flush=True)
+        except Exception:
+            for s in servers:
+                s.server_close()
+            raise
+        for s in servers:
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.servers, self.stopping = servers, threading.Event()
+        threading.Thread(target=_sync_loop, args=(self.stopping,), daemon=True).start()
+        self.info = (f"SSC Server {VERSION} on {cfg['web']['bind']}:{cfg['web']['port']} ({'https' if cfg['web']['https'] and TLS['on'] else 'http'})"
+                     + (f" and HTTPS on :{cfg['web']['https_port']}" if tls_srv else ""))
+        print(self.info, flush=True)
+
+    def stop(self):
+        if self.stopping:
+            self.stopping.set()
+        for s in self.servers:
+            s.shutdown()
+            s.server_close()
+        self.servers = []
+
+
 def run():
     os.environ.setdefault("SSC_VAULT", "file")
-    cfg = serverconf.load()
-    sync_core_settings(cfg)
-    core.db()
-    srv = build(cfg)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    tls_srv = build_tls(cfg)
-    if tls_srv:
-        threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
-    links = None
-    if cfg["links"]["enabled"]:
-        try:
-            links = ThreadingHTTPServer((cfg["web"]["bind"], cfg["links"]["port"]), ssc.make_parent_handler())
-            threading.Thread(target=links.serve_forever, daemon=True).start()
-        except OSError as e:
-            print("Parent link server not started:", e, flush=True)
-    stop = threading.Event()
-    threading.Thread(target=_sync_loop, args=(stop,), daemon=True).start()
-    print(f"SSC Server {VERSION} on {cfg['web']['bind']}:{cfg['web']['port']} ({'https' if cfg['web']['https'] and TLS['on'] else 'http'})"
-          + (f" and HTTPS on :{cfg['web']['https_port']}" if tls_srv else ""), flush=True)
+    Service().start()
     try:
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
-        stop.set()
+        pass
+
+

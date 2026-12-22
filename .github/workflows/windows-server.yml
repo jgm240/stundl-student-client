@@ -1,0 +1,31 @@
+# SSC Server for Windows: one EXE with a window, 64 and 32 bit. Runs when its files change, or from the Actions tab.
+name: Windows server EXE
+on:
+  push:
+    paths: ["server/winserver.py", "build_winserver.py", "tests/test_winserver.py", ".github/workflows/windows-server.yml"]
+  workflow_dispatch:
+jobs:
+  exe:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", architecture: "${{ matrix.arch }}" }
+      - run: python -m pip install pyinstaller pillow segno
+      - run: python -m unittest discover -s tests -p "test_winserver.py" -v
+      - run: python build_winserver.py
+      - name: Start the built program and ask it for its pages
+        shell: bash
+        run: |
+          SSC_DATA_DIR="$RUNNER_TEMP/ssc-server" timeout 180 dist/SSC-Server-${{ matrix.arch }}.exe --smoke smoke.txt || true
+          cat smoke.txt; echo
+          cat "$RUNNER_TEMP/ssc-server/server.log" || true
+          test "$(cat smoke.txt)" = OK
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSC-Server-Windows-${{ matrix.arch }}
+          path: dist/SSC-Server-*.exe

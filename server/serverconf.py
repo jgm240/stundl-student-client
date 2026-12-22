@@ -57,6 +57,11 @@ DEFAULTS = {
 }
 
 
+def windows_edition():
+    """The Windows program (server/winserver.py): the web service only - no network, SSH, power, terminal, file manager or self-update."""
+    return os.environ.get("SSC_EDITION") == "windows"
+
+
 def state_dir():
     return Path(os.environ.get("SSC_DATA_DIR") or "/var/lib/ssc")
 
